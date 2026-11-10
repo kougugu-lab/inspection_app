@@ -48,9 +48,17 @@ def _ensure_mixer():
 
 try:
     from ultralytics import YOLO
+    from ultralytics.utils.plotting import Annotator, colors as yolo_colors
     YOLO_AVAILABLE = True
 except ImportError:
     YOLO_AVAILABLE = False
+
+try:
+    from sahi import AutoDetectionModel
+    from sahi.predict import get_sliced_prediction
+    SAHI_AVAILABLE = True
+except ImportError:
+    SAHI_AVAILABLE = False
 
 
 class InspectionSystem:
@@ -90,6 +98,7 @@ class InspectionSystem:
         self.settings_open = False        # 設定画面表示中フラグ（設定画面が開いている間は検査を行わない）
 
         self.model = None
+        self.sahi_model = None
         self.is_ncnn = False
         self.model_lock = threading.Lock()
         self.load_model()
@@ -220,6 +229,7 @@ class InspectionSystem:
 
     def load_model(self):
         """設定されたパスからYOLOモデルをロードする (.pt / ncnn フォルダ両対応)"""
+        self.sahi_model = None
         if not YOLO_AVAILABLE:
             self.logger.warning("ultralytics がインストールされていないため、推論はシミュレーションモードで動作します。")
             return
@@ -268,8 +278,78 @@ class InspectionSystem:
                     pass  # ウォームアップ失敗は無視（実際の推論には影響しない）
             threading.Thread(target=_warmup, daemon=True).start()
 
+            # --- SAHIモデルの事前初期化 ---
+            if bool(self.settings.data["inference"].get("sahi_enabled", False)) and SAHI_AVAILABLE:
+                self._init_sahi_model()
+
         except Exception as e:
             self.logger.error(f"YOLOモデルのロードに失敗しました: {e}")
+
+    def _init_sahi_model(self):
+        """SAHIスライシング推論モデル (AutoDetectionModel) の初期化"""
+        if not SAHI_AVAILABLE:
+            self.logger.warning("sahiパッケージがインストールされていないため、SAHIは無効化されます。")
+            self.sahi_model = None
+            return None
+        if self.model is None:
+            self.sahi_model = None
+            return None
+
+        try:
+            threshold = float(self.settings.data["inference"].get("threshold", 0.5))
+            device = "cpu"
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    device = "cuda:0"
+            except Exception:
+                pass
+
+            self.sahi_model = AutoDetectionModel.from_pretrained(
+                model_type="yolov8",
+                model=self.model,
+                confidence_threshold=threshold,
+                device=device
+            )
+            self.logger.info(f"SAHIスライシング推論モデルを初期化しました (device={device})")
+            return self.sahi_model
+        except Exception as ex:
+            self.logger.error(f"SAHIモデルの初期化に失敗しました: {ex}")
+            self.sahi_model = None
+            return None
+
+    @staticmethod
+    def _draw_sahi_boxes(frame, boxes_info, model_names=None):
+        """
+        SAHI検出ボックスをYOLOのplot()と同等のデザイン（Annotator）で描画する。
+        boxes_info: [(x1, y1, x2, y2, cls_name, conf), ...]
+        model_names: {cls_id: cls_name} の辞書（YOLOモデルのnames属性）
+        """
+        if not YOLO_AVAILABLE:
+            # ultralytics 未インストール時のフォールバック描画
+            img = frame.copy()
+            for x1, y1, x2, y2, cls_name, conf in boxes_info:
+                color = (79, 195, 247)
+                cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+                label = f"{cls_name} {conf:.2f}"
+                (w, h), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 1.0, 2)
+                y_top = max(0, y1 - h - 6)
+                cv2.rectangle(img, (x1, y_top), (x1 + w + 4, y1), color, -1)
+                cv2.putText(img, label, (x1 + 2, y1 - 4),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 0), 2, cv2.LINE_AA)
+            return img
+
+        # クラス名→ID の逆引きマップ（YOLOカラーパレットとクラス色を合わせる）
+        name_to_id = {}
+        if model_names:
+            name_to_id = {v: k for k, v in model_names.items()}
+
+        annotator = Annotator(frame.copy(), line_width=None, font_size=None)
+        for x1, y1, x2, y2, cls_name, conf in boxes_info:
+            cls_id = name_to_id.get(cls_name, hash(cls_name) % 80)
+            color = yolo_colors(cls_id, bgr=True)
+            annotator.box_label([x1, y1, x2, y2], f"{cls_name} {conf:.2f}", color=color)
+        return annotator.result()
 
     def get_results_dir(self):
         """設定から結果保存ディレクトリを取得する"""
@@ -1538,6 +1618,8 @@ class InspectionSystem:
                     detections = {}
                     confidence = 0.0
                     _yolo_res = None
+                    use_sahi = False
+                    sahi_boxes = []
                     frame_to_save = frame
 
                     conditions = conditions_cache.get(cid, [])
@@ -1552,20 +1634,66 @@ class InspectionSystem:
                                 # 判定しきい値・重複判定しきい値を取得
                                 threshold = d["inference"].get("threshold", 0.5)
                                 iou_threshold = float(d["inference"].get("iou", 0.7))
-                                # 実際のモデル推論 (ハーフ精度 + 閾値を適用)
-                                with self.model_lock:
-                                    res = self.model.predict(frame, conf=threshold, iou=iou_threshold, half=not self.is_ncnn, verbose=False)[0]
-                                _yolo_res = res
+                                use_sahi = bool(d["inference"].get("sahi_enabled", False)) and SAHI_AVAILABLE
+                                sahi_boxes = []
 
-                                # クラスごとの個数を集計
-                                for box in res.boxes:
-                                    conf_val = float(box.conf[0])
-                                    if conf_val < threshold:
-                                        continue
-                                    cls_id = int(box.cls[0])
-                                    cls_name = res.names[cls_id]
-                                    detections[cls_name] = detections.get(cls_name, 0) + 1
-                                    confidence = max(confidence, conf_val)
+                                if use_sahi:
+                                    if self.sahi_model is None:
+                                        self._init_sahi_model()
+                                    if self.sahi_model is not None:
+                                        slice_w = int(d["inference"].get("sahi_slice_width", 640))
+                                        slice_h = int(d["inference"].get("sahi_slice_height", 640))
+                                        overlap = float(d["inference"].get("sahi_overlap_ratio", 0.2))
+                                        with self.model_lock:
+                                            self.sahi_model.confidence_threshold = threshold
+                                            sahi_res = get_sliced_prediction(
+                                                frame,
+                                                detection_model=self.sahi_model,
+                                                slice_height=slice_h,
+                                                slice_width=slice_w,
+                                                overlap_height_ratio=overlap,
+                                                overlap_width_ratio=overlap,
+                                                postprocess_type="NMS",
+                                                postprocess_match_threshold=iou_threshold,
+                                                verbose=0
+                                            )
+                                        for obj in sahi_res.object_prediction_list:
+                                            conf_val = float(obj.score.value)
+                                            if conf_val < threshold:
+                                                continue
+                                            cls_name = obj.category.name
+                                            detections[cls_name] = detections.get(cls_name, 0) + 1
+                                            confidence = max(confidence, conf_val)
+                                            bbox = obj.bbox
+                                            sahi_boxes.append((int(bbox.minx), int(bbox.miny), int(bbox.maxx), int(bbox.maxy), cls_name, conf_val))
+                                    else:
+                                        # SAHI初期化失敗時は通常YOLOへフォールバック
+                                        with self.model_lock:
+                                            res = self.model.predict(frame, conf=threshold, iou=iou_threshold, half=not self.is_ncnn, verbose=False)[0]
+                                        _yolo_res = res
+                                        for box in res.boxes:
+                                            conf_val = float(box.conf[0])
+                                            if conf_val < threshold:
+                                                continue
+                                            cls_id = int(box.cls[0])
+                                            cls_name = res.names[cls_id]
+                                            detections[cls_name] = detections.get(cls_name, 0) + 1
+                                            confidence = max(confidence, conf_val)
+                                else:
+                                    # 実際のモデル推論 (ハーフ精度 + 閾値を適用)
+                                    with self.model_lock:
+                                        res = self.model.predict(frame, conf=threshold, iou=iou_threshold, half=not self.is_ncnn, verbose=False)[0]
+                                    _yolo_res = res
+
+                                    # クラスごとの個数を集計
+                                    for box in res.boxes:
+                                        conf_val = float(box.conf[0])
+                                        if conf_val < threshold:
+                                            continue
+                                        cls_id = int(box.cls[0])
+                                        cls_name = res.names[cls_id]
+                                        detections[cls_name] = detections.get(cls_name, 0) + 1
+                                        confidence = max(confidence, conf_val)
 
                             except Exception as e:
                                 import traceback
@@ -1594,7 +1722,12 @@ class InspectionSystem:
                     is_first_record = (cid, cam_name) not in final_best_frames
                     prev_was_ng = not is_first_record and final_best_frames[(cid, cam_name)][2] == "NG"
                     if is_first_record or res_type == "OK" or prev_was_ng:
-                        if _yolo_res is not None:
+                        if use_sahi and sahi_boxes:
+                            frame_to_save = self._draw_sahi_boxes(
+                                frame, sahi_boxes,
+                                model_names=self.model.names if self.model else None
+                            )
+                        elif _yolo_res is not None:
                             frame_to_save = _yolo_res.plot(conf=threshold)
                         final_best_frames[(cid, cam_name)] = (frame_to_save, frame, res_type, confidence, cond_summary, det_summary)
 

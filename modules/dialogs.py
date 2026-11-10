@@ -45,6 +45,15 @@ except ImportError:
     YOLO_AVAILABLE = False
 
 
+def is_sahi_available() -> bool:
+    """SAHIライブラリが利用可能かチェックする"""
+    try:
+        import sahi
+        return True
+    except ImportError:
+        return False
+
+
 def detect_available_cameras():
     """OSが認識しているカメラデバイスを探索し、
     [(index_int, display_label_str, by_path_str), ...] のリストを返す。
@@ -2100,6 +2109,67 @@ class SettingsDialog(tk.Toplevel):
                 return _upd
             v.trace_add("write", _mk_upd())
 
+        # --- SAHI (スライシング推論) 設定 ---
+        _section_title(g1, "▼ SAHI（画像分割・高精度スライシング推論）")
+
+        r_sahi = _row_frame(g1)
+        v_sahi = tk.BooleanVar(value=bool(s.get("sahi_enabled", False)))
+
+        def _on_sahi_toggle():
+            if v_sahi.get():
+                if not is_sahi_available():
+                    messagebox.showerror(
+                        "SAHI未検出",
+                        "SAHIライブラリがインストールされていないため有効化できません。\n"
+                        "端末（ターミナル）で以下のコマンドを実行してください:\n\n"
+                        "pip install sahi",
+                        parent=self
+                    )
+                    v_sahi.set(False)
+                    s["sahi_enabled"] = False
+                    return
+            s["sahi_enabled"] = v_sahi.get()
+            self._mark_changed()
+
+        cb_sahi = tk.Checkbutton(
+            r_sahi,
+            text="SAHI（画像分割・高精度スライシング推論）を有効にする",
+            variable=v_sahi, font=FONT_NORMAL,
+            bg=COLOR_BG_PANEL, fg=COLOR_TEXT_MAIN,
+            activebackground=COLOR_BG_PANEL, activeforeground=COLOR_TEXT_MAIN,
+            selectcolor=COLOR_BG_INPUT,
+            command=_on_sahi_toggle
+        )
+        cb_sahi.pack(side=tk.LEFT)
+        Tooltip(cb_sahi, "画像を小領域に分割して推論することで、極小物体や遠距離物体の検出精度を大幅に高めます。\n※推論処理時間は通常より長くなります。要sahiパッケージ。")
+
+        sahi_params = [
+            ("スライス幅:", "sahi_slice_width", "px",
+             "画像を分割する1タイルの幅です（推奨: 512〜640）。画像解像度や対象物体の大きさに応じて調整します。", 128, 3840, 32),
+            ("スライス高さ:", "sahi_slice_height", "px",
+             "画像を分割する1タイルの高さです（推奨: 512〜640）。", 128, 3840, 32),
+            ("オーバーラップ率:", "sahi_overlap_ratio", "比率",
+             "隣り合うスライス同士の重なり割合です（0.0〜0.6、推奨: 0.20）。スライス境界での検出漏れを防ぎます。", 0.0, 0.6, 0.05),
+        ]
+        for lbl_txt, key, unit, tip, min_val, max_val, inc in sahi_params:
+            r = _row_frame(g1)
+            _lbl(r, lbl_txt, tip)
+            default_val = 0.2 if key == "sahi_overlap_ratio" else 640
+            v_val = tk.StringVar(value=str(s.get(key, default_val)))
+            ent = self._spinbox(r, v_val, min_val, max_val, inc, width=8, key_path=f"inference.{key}")
+            ent.pack(side=tk.LEFT)
+            _unit(r, unit)
+            def _mk_sahi_upd(ky=key, var=v_val):
+                def _upd(*a):
+                    val = var.get()
+                    try:
+                        s[ky] = float(val) if "." in val else int(val)
+                    except Exception:
+                        pass
+                    self._mark_changed()
+                return _upd
+            v_val.trace_add("write", _mk_sahi_upd())
+
         # =====================================================================
         # 2. 出力制御 & 生産ライン同期
         # =====================================================================
@@ -2789,6 +2859,17 @@ ctl.!default {{
         return True
 
     def save_and_close(self):
+        # SAHI設定のバリデーション (未インストール時の有効化防止)
+        if bool(self.temp_data.get("inference", {}).get("sahi_enabled", False)):
+            if not is_sahi_available():
+                messagebox.showerror(
+                    "バリデーションエラー",
+                    "SAHIが有効に設定されていますが、sahiパッケージがインストールされていません。\n"
+                    "端末で 'pip install sahi' を実行するか、SAHI設定を無効にしてください。",
+                    parent=self
+                )
+                return
+
         # バリデーション前に最新の出力ピン設定を同期
         try:
             self.temp_data["gpio"]["outputs"]["ok"] = self.v_ok.get()

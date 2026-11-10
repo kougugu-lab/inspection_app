@@ -56,7 +56,11 @@ class SettingsManager:
                 "preview_fps": 2,
                 "ok_output_time": 0.5,
                 "ng_output_time": "",
-                "ng_output_hold": False
+                "ng_output_hold": False,
+                "sahi_enabled": False,
+                "sahi_slice_width": 640,
+                "sahi_slice_height": 640,
+                "sahi_overlap_ratio": 0.2
             },
             "storage": {
                 "results_dir": os.path.join(os.path.expanduser("~"), "results"),
