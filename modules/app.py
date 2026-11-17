@@ -100,6 +100,7 @@ class InspectionSystem:
         self.model = None
         self.sahi_model = None
         self.is_ncnn = False
+        self._use_half = False  # CUDA有効時のみTrue（load_model()で設定）
         self.model_lock = threading.Lock()
         self.load_model()
 
@@ -261,8 +262,25 @@ class InspectionSystem:
             is_ncnn = path_obj.is_dir() or str(model_path).endswith(".ncnn")
             self.model = YOLO(model_path, task="detect") if is_ncnn else YOLO(model_path)
             self.is_ncnn = is_ncnn
+
+            # CUDA が利用できない環境（Raspberry Pi 等）では half=True は無効にする
+            try:
+                import torch
+                self._use_half = not is_ncnn and torch.cuda.is_available()
+            except Exception:
+                self._use_half = False
+
             fmt = "ncnn" if is_ncnn else "pt"
-            self.logger.info(f"YOLOモデルをロードしました ({fmt}): {model_path}")
+            # モデルのアーキテクチャ名を取得（YOLO8/11/26 等を判別してログ出力）
+            arch_name = ""
+            try:
+                arch_name = getattr(self.model.model, "yaml", {}).get("yaml_file", "")
+                if not arch_name:
+                    arch_name = str(getattr(self.model, "model_name", "")) or ""
+            except Exception:
+                arch_name = ""
+            arch_info = f" [{arch_name}]" if arch_name else ""
+            self.logger.info(f"YOLOモデルをロードしました ({fmt}){arch_info}: {model_path}")
 
             # --- ウォームアップ推論 ---
             # YOLOは初回 predict() 時に内部グラフのJITコンパイルが走るため
@@ -1669,7 +1687,7 @@ class InspectionSystem:
                                     else:
                                         # SAHI初期化失敗時は通常YOLOへフォールバック
                                         with self.model_lock:
-                                            res = self.model.predict(frame, conf=threshold, iou=iou_threshold, half=not self.is_ncnn, verbose=False)[0]
+                                            res = self.model.predict(frame, conf=threshold, iou=iou_threshold, half=self._use_half, verbose=False)[0]
                                         _yolo_res = res
                                         for box in res.boxes:
                                             conf_val = float(box.conf[0])
@@ -1680,9 +1698,9 @@ class InspectionSystem:
                                             detections[cls_name] = detections.get(cls_name, 0) + 1
                                             confidence = max(confidence, conf_val)
                                 else:
-                                    # 実際のモデル推論 (ハーフ精度 + 閾値を適用)
+                                    # 実際のモデル推論 (ハーフ精度はCUDA有効時のみ適用)
                                     with self.model_lock:
-                                        res = self.model.predict(frame, conf=threshold, iou=iou_threshold, half=not self.is_ncnn, verbose=False)[0]
+                                        res = self.model.predict(frame, conf=threshold, iou=iou_threshold, half=self._use_half, verbose=False)[0]
                                     _yolo_res = res
 
                                     # クラスごとの個数を集計
@@ -1926,6 +1944,43 @@ class InspectionSystem:
         retries = 1 if is_skip else inference_cfg.get("max_retries", 5)
         interval = inference_cfg.get("burst_interval", 0.5)
         captured_frames = self._capture_burst_images(retries, interval)
+
+        # --- 映像取得失敗時のNG出力（検査モード＆SKIPでない場合のみ） ---
+        if mode == "inspection" and not is_skip and not captured_frames:
+            self.logger.error("映像取得失敗: カメラからフレームを1枚も取得できませんでした。NG出力します。")
+            self.update_status(f"NG (映像取得失敗) ({pat_name})", COLOR_NG)
+            self.add_history(trig_id, commit_num=current_commit_num, commit_str=current_commit_str)
+            self.append_to_csv(pat_name, "N/A", "映像取得失敗", "0", "NG", 0.0, commit_str=current_commit_str)
+
+            if self.out_ok:
+                try: self.out_ok.off()
+                except Exception: pass
+            if self.out_ng:
+                ng_hold = bool(inference_cfg.get("ng_output_hold", False))
+                ng_time_str = str(inference_cfg.get("ng_output_time", "")).strip()
+                if ng_hold or ng_time_str == "":
+                    self.out_ng.on()
+                else:
+                    try:
+                        ng_sec = float(ng_time_str)
+                        if ng_sec > 0:
+                            self.out_ng.on()
+                            ng_msec = int(ng_sec * 1000)
+                            def _ng_off_cap():
+                                if self.out_ng: self.out_ng.off()
+                            self.root.after(max(10, ng_msec), _ng_off_cap)
+                    except ValueError:
+                        pass
+            bp = inference_cfg.get("buzzer_path", "")
+            if bp and PYGAME_AVAILABLE and os.path.exists(bp):
+                try:
+                    _ensure_mixer()
+                    pygame.mixer.music.load(bp)
+                    pygame.mixer.music.play(-1)
+                except Exception: pass
+
+            # サイクル完了処理はスキップせず通常通り進行させる
+            # (以降の "--- 判定処理 ---" は空リストで通過し、GPIO出力はここで済み)
 
         # --- 判定処理 ---
         results, final_best_frames = self._inspect_frames(
