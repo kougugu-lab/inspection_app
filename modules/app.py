@@ -209,21 +209,20 @@ class InspectionSystem:
         self.mock_indicators = {}
         _outputs = self.settings.data["gpio"]["outputs"]
         _indicator_defs = [
-            ("OK出力",    _outputs.get("ok",   ""), COLOR_OK),
-            ("NG出力",    _outputs.get("ng",   ""), COLOR_NG),
-            ("SKIP出力",  _outputs.get("skip", ""), COLOR_WARNING),
-            ("検査中出力", _outputs.get("busy", ""), COLOR_ACCENT),
+            ("OK出力",    "ok",   COLOR_OK),
+            ("NG出力",    "ng",   COLOR_NG),
+            ("SKIP出力",  "skip", COLOR_WARNING),
+            ("検査出力",  "busy", COLOR_ACCENT),
         ]
-        has_out = False
-        for name, pin, color in _indicator_defs:
-            pin_str = str(pin).strip() if pin is not None else ""
-            if pin_str == "":
-                continue
-            has_out = True
+        for name, key, color in _indicator_defs:
+            raw_pin = _outputs.get(key, "")
+            pin_str = str(raw_pin).strip() if raw_pin is not None else ""
+            label_text = f"{name} (ピン {pin_str})" if pin_str else f"{name} (仮想)"
+
             f = tk.Frame(inner_s, bg=COLOR_BG_PANEL)
             f.pack(fill=tk.X, pady=6)
             
-            lbl = tk.Label(f, text=f"{name} (ピン {pin_str})", font=FONT_NORMAL, bg=COLOR_BG_PANEL, 
+            lbl = tk.Label(f, text=label_text, font=FONT_NORMAL, bg=COLOR_BG_PANEL, 
                            fg=COLOR_TEXT_MAIN, width=18, anchor="w")
             lbl.pack(side=tk.LEFT)
             
@@ -234,11 +233,9 @@ class InspectionSystem:
 
             ind = tk.Frame(outer_ind, bg="#444")
             ind.pack(fill=tk.BOTH, expand=True)
-            self.mock_indicators[pin_str] = (ind, color)
 
-        if not has_out:
-            tk.Label(inner_s, text="※出力ピンは設定されていません（空欄）",
-                     font=FONT_NORMAL, bg=COLOR_BG_PANEL, fg=COLOR_TEXT_SUB).pack(pady=8)
+            watch_key = pin_str if pin_str else f"mock_{key}"
+            self.mock_indicators[watch_key] = (ind, color)
 
         # 凡例・閉じる
         low_f = tk.Frame(container, bg=COLOR_BG_MAIN)
@@ -504,37 +501,25 @@ class InspectionSystem:
             def _init_out(key):
                 raw = data["gpio"]["outputs"].get(key, "")
                 raw_str = str(raw).strip() if raw is not None else ""
-                if raw_str == "":
-                    return None
-                try:
-                    pin_num = int(raw_str)
-                    dev = OutputDevice(pin_num)
-                    self.outputs[key] = dev
-                    return dev
-                except Exception as ex:
-                    self.logger.warning(f"{key}出力ピン初期化失敗 (pin={raw_str}): {ex}")
-                    return None
+                if raw_str != "":
+                    try:
+                        pin_num = int(raw_str)
+                        dev = OutputDevice(pin_num)
+                        self.outputs[key] = dev
+                        return dev
+                    except Exception as ex:
+                        self.logger.warning(f"{key}出力ピン初期化失敗 (pin={raw_str}): {ex}")
+                # Windows等のモック環境でピン未設定の場合、仮想モックデバイスを作成してUI点灯テストを可能にする
+                if not is_gpio_available():
+                    mock_dev = OutputDevice(f"mock_{key}")
+                    self.outputs[key] = mock_dev
+                    return mock_dev
+                return None
 
             self.out_ok = _init_out("ok")
             self.out_ng = _init_out("ng")
-
-            # SKIP出力・検査中(busy)出力（ピン未設定=空白の場合は None のまま）
-            def _init_optional_out(key):
-                raw = data["gpio"]["outputs"].get(key, "")
-                raw_str = str(raw).strip() if raw is not None else ""
-                if raw_str == "":
-                    return None
-                try:
-                    pin_num = int(raw_str)
-                    dev = OutputDevice(pin_num)
-                    self.outputs[key] = dev
-                    return dev
-                except Exception as ex:
-                    self.logger.warning(f"{key}出力ピン初期化失敗 (pin={raw_str}): {ex}")
-                    return None
-
-            self.out_skip = _init_optional_out("skip")
-            self.out_busy = _init_optional_out("busy")
+            self.out_skip = _init_out("skip")
+            self.out_busy = _init_out("busy")
 
             # Linux環境でのカメラ by_path 自動マイグレーション（未設定の場合に物理USBポートを自動記憶）
             if sys.platform.startswith("linux"):

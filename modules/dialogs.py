@@ -401,7 +401,7 @@ class GPIOTestDialog(tk.Toplevel):
             "ok": "OK出力",
             "ng": "NG出力",
             "skip": "SKIP出力",
-            "busy": "検査中出力",
+            "busy": "検査出力",
         }
         self.output_states = {}
 
@@ -644,7 +644,7 @@ class SettingsDialog(tk.Toplevel):
             "2. GPIOピン設定": "【概要】Raspberry PiのGPIOピンへの配線設定です。\n"
                             "・トリガー: 検査を起動する入力ピンです。リスト上から順に入力待ちとなり、順番通りに入力された場合のみ有効です。\n"
                             "・パターン判定ピン: どの検査パターンを使うかをピンのON/OFFで決めます。\n"
-                            "・出力(OK/NG/SKIP/検査中): 判定結果や検査中信号を外部装置（SiO等）へ送る出力ピンです（空欄で無効化）。\n"
+                            "・出力(OK/NG/SKIP/検査出力): 判定結果や検査中信号を外部装置（SiO等）へ送る出力ピンです（空欄で無効化）。\n"
                             "・40Pin Map: Raspberry Piの配線図を参照できます。クリックでBCM番号を入力できます。",
             "3. パターン設定": "【概要】判定ピンの状態に応じ、AIが「合格」とする条件を定義します。\n"
                            "・名称: 何の検査か分かりやすい名前を付けます。\n"
@@ -1248,7 +1248,7 @@ class SettingsDialog(tk.Toplevel):
         Tooltip(f_out.grid_slaves(row=1, column=0)[0], "判定NG時、またはエラー時にON信号を出す GPIO ピン番号です。空欄で未使用。")
         _make_out_row(f_out, "SKIP出力:", self.v_skip, 2, "skip")
         Tooltip(f_out.grid_slaves(row=2, column=0)[0], "判定SKIPパターン時にON信号を出す GPIO ピン番号です。空欄で未使用。")
-        _make_out_row(f_out, "検査中出力:", self.v_busy, 3, "busy")
+        _make_out_row(f_out, "検査出力:", self.v_busy, 3, "busy")
         Tooltip(f_out.grid_slaves(row=3, column=0)[0], "トリガー入力から検査完了までの間、ONを出力する GPIO ピン番号です。空欄で未使用。")
 
         # ステータスバー
@@ -2840,7 +2840,7 @@ ctl.!default {{
             all_pins.append((_get_val(s["pin"]), s["name"]))
         # 出力ピンを収集（空白=未使用は重複チェック対象外）
         outputs = self.temp_data["gpio"]["outputs"]
-        for key, label in [("ok", "OK出力"), ("ng", "NG出力"), ("skip", "SKIP出力"), ("busy", "検査中出力")]:
+        for key, label in [("ok", "OK出力"), ("ng", "NG出力"), ("skip", "SKIP出力"), ("busy", "検査出力")]:
             v = outputs.get(key, "")
             p = _get_val(v)
             if p == -1:
@@ -2920,7 +2920,7 @@ ctl.!default {{
         skip_val = _pin_str_to_val(self.v_skip.get())
         busy_val = _pin_str_to_val(self.v_busy.get())
 
-        for label, val in [("OK出力", ok_val), ("NG出力", ng_val), ("SKIP出力", skip_val), ("検査中出力", busy_val)]:
+        for label, val in [("OK出力", ok_val), ("NG出力", ng_val), ("SKIP出力", skip_val), ("検査出力", busy_val)]:
             if val == "INVALID":
                 messagebox.showerror("バリデーションエラー", f"{label}ピンには半角数字または空欄を入力してください", parent=self)
                 return
@@ -3016,7 +3016,7 @@ ctl.!default {{
             used_pins[p] = f"パターンピン: {s.get('name', 'パターンピン')}"
 
         # 出力ピンの重複チェック（空欄=未設定はスキップ）
-        for key, label in [("ok", "OK出力"), ("ng", "NG出力"), ("skip", "SKIP出力"), ("busy", "検査中出力")]:
+        for key, label in [("ok", "OK出力"), ("ng", "NG出力"), ("skip", "SKIP出力"), ("busy", "検査出力")]:
             raw = self.temp_data["gpio"]["outputs"].get(key, "")
             raw_str = str(raw).strip() if raw is not None else ""
             if raw_str == "":
