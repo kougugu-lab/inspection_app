@@ -397,41 +397,44 @@ class GPIOTestDialog(tk.Toplevel):
                               fg=COLOR_TEXT_MAIN, padx=20, pady=20)
         f_out.pack(fill=tk.X, padx=20, pady=10)
 
-        self.output_state_ok = False
-        self.output_state_ng = False
+        out_labels = {
+            "ok": "OK出力",
+            "ng": "NG出力",
+            "skip": "SKIP出力",
+            "busy": "検査中出力",
+        }
+        self.output_states = {}
 
-        def toggle_out(key, btn):
-            if key == "ok":
-                self.output_state_ok = not self.output_state_ok
-                state = self.output_state_ok
-            else:
-                self.output_state_ng = not self.output_state_ng
-                state = self.output_state_ng
-
+        def toggle_out(key, btn, lbl_name):
+            self.output_states[key] = not self.output_states.get(key, False)
+            state = self.output_states[key]
             if key in self.outputs:
                 if state:
                     self.outputs[key].on()
-                    btn.config(text=f"{key.upper()}出力 (ON)",
+                    btn.config(text=f"{lbl_name} (ON)",
                                bg=COLOR_WARNING, fg="black")
                 else:
                     self.outputs[key].off()
-                    btn.config(text=f"{key.upper()}出力 (OFF)",
+                    btn.config(text=f"{lbl_name} (OFF)",
                                bg=COLOR_BG_INPUT, fg=COLOR_TEXT_MAIN)
 
         btn_f = tk.Frame(f_out, bg=COLOR_BG_PANEL)
         btn_f.pack(fill=tk.X, pady=(0, 10))
 
-        btn_ok = tk.Button(btn_f, text="OK出力 (OFF)", font=FONT_BTN_LARGE,
-                           bg=COLOR_BG_INPUT, fg=COLOR_TEXT_MAIN,
-                           relief="flat", width=15)
-        btn_ok.pack(side=tk.LEFT, padx=10)
-        btn_ok.config(command=lambda: toggle_out("ok", btn_ok))
+        has_any_out = False
+        for key, lbl_name in out_labels.items():
+            if key in self.outputs:
+                has_any_out = True
+                btn = tk.Button(btn_f, text=f"{lbl_name} (OFF)", font=FONT_BTN_LARGE,
+                                bg=COLOR_BG_INPUT, fg=COLOR_TEXT_MAIN,
+                                relief="flat", width=14)
+                btn.pack(side=tk.LEFT, padx=6)
+                btn.config(command=lambda k=key, b=btn, l=lbl_name: toggle_out(k, b, l))
 
-        btn_ng = tk.Button(btn_f, text="NG出力 (OFF)", font=FONT_BTN_LARGE,
-                           bg=COLOR_BG_INPUT, fg=COLOR_TEXT_MAIN,
-                           relief="flat", width=15)
-        btn_ng.pack(side=tk.LEFT, padx=10)
-        btn_ng.config(command=lambda: toggle_out("ng", btn_ng))
+        if not has_any_out:
+            tk.Label(btn_f, text="※出力ピンは設定されていません（空欄）",
+                     font=FONT_NORMAL, bg=COLOR_BG_PANEL,
+                     fg=COLOR_TEXT_SUB).pack(anchor="w", padx=10)
 
         tk.Label(f_out, text="(※クリックでON/OFFが切り替わります)",
                  font=FONT_NORMAL, bg=COLOR_BG_PANEL,
@@ -462,8 +465,14 @@ class GPIOTestDialog(tk.Toplevel):
                         self.input_names["reset"] = f"NGリセット入力 (ピン:{r_num})"
                 except Exception:
                     pass
-            self.outputs["ok"] = OutputDevice(self.gpio_settings["outputs"]["ok"])
-            self.outputs["ng"] = OutputDevice(self.gpio_settings["outputs"]["ng"])
+            for key in ("ok", "ng", "skip", "busy"):
+                raw_pin = self.gpio_settings.get("outputs", {}).get(key)
+                if raw_pin is not None and str(raw_pin).strip() != "":
+                    try:
+                        p_num = int(str(raw_pin).strip())
+                        self.outputs[key] = OutputDevice(p_num)
+                    except Exception as ex:
+                        print(f"GPIO Output Device Init Error ({key}={raw_pin}): {ex}")
         except Exception as e:
             import traceback
             print(f"GPIO Init Error in Test: {e}")
@@ -529,8 +538,10 @@ class SettingsDialog(tk.Toplevel):
         self.pat_body = tk.Frame()  # type: ignore
         self.lb_pat = tk.Listbox()  # type: ignore
         
-        self.v_ok = tk.IntVar(value=self.temp_data["gpio"]["outputs"]["ok"])
-        self.v_ng = tk.IntVar(value=self.temp_data["gpio"]["outputs"]["ng"])
+        self.v_ok = tk.StringVar(value=str(self.temp_data["gpio"]["outputs"].get("ok", "")))
+        self.v_ng = tk.StringVar(value=str(self.temp_data["gpio"]["outputs"].get("ng", "")))
+        self.v_skip = tk.StringVar(value=str(self.temp_data["gpio"]["outputs"].get("skip", "")))
+        self.v_busy = tk.StringVar(value=str(self.temp_data["gpio"]["outputs"].get("busy", "")))
         reset_val = self.temp_data["gpio"].get("reset_pin", 23)
         self.v_reset_pin = tk.StringVar(value=str(reset_val if reset_val is not None else 23))
 
@@ -633,7 +644,7 @@ class SettingsDialog(tk.Toplevel):
             "2. GPIOピン設定": "【概要】Raspberry PiのGPIOピンへの配線設定です。\n"
                             "・トリガー: 検査を起動する入力ピンです。リスト上から順に入力待ちとなり、順番通りに入力された場合のみ有効です。\n"
                             "・パターン判定ピン: どの検査パターンを使うかをピンのON/OFFで決めます。\n"
-                            "・出力(OK/NG): 判定結果を外部装置（SiO等）へ送る出力ピンです。\n"
+                            "・出力(OK/NG/SKIP/検査中): 判定結果や検査中信号を外部装置（SiO等）へ送る出力ピンです（空欄で無効化）。\n"
                             "・40Pin Map: Raspberry Piの配線図を参照できます。クリックでBCM番号を入力できます。",
             "3. パターン設定": "【概要】判定ピンの状態に応じ、AIが「合格」とする条件を定義します。\n"
                            "・名称: 何の検査か分かりやすい名前を付けます。\n"
@@ -651,7 +662,7 @@ class SettingsDialog(tk.Toplevel):
                             "・重複判定しきい値: 検出した枠同士の重なり具合（重複度）の基準値です。値を下げると重なりが小さくても同一部品と判定し、検出枠をまとめます。\n"
                             "・最大リトライ: 1回のトリガーで何回まで撮り直すか。撮影モードではこの回数分を全て保存します。\n"
                             "・結果表示時間: 判定後、その画像を画面に表示し続ける秒数です。\n"
-                            "・OK/NG出力時間: 信号を何秒間出し続けるかです。NGを空欄にするか「ブザー停止まで保持」チェックボックスをONにすると停止ボタンが押されるまで保持します。\n"
+                            "・OK/NG/SKIP出力時間: 信号を何秒間出し続けるかです。NGを空欄にするか「ブザー停止まで保持」チェックボックスをONにすると停止ボタンが押されるまで保持します。\n"
                             "・ブザー音パス: 判定時に鳴らす音声ファイルの場所を指定します。\n"
                             "・自動削除有効: 容量上限を超えた際、古い画像から順に自動削除します。CSVログは削除されません。\n"
                             "・最大容量上限: 指定したGB数を超えると削除を開始します。デフォルトはディスクの全容量です。\n"
@@ -1181,11 +1192,13 @@ class SettingsDialog(tk.Toplevel):
             e = self._entry(parent, var, width=5, key_path=f"gpio.outputs.{key}")
             e.grid(row=row, column=1, padx=10)
             e.bind("<FocusIn>", lambda ev: self._set_active_entry(e, var))
-            
-            active_color = COLOR_OK if key == "ok" else COLOR_NG
-            active_fg = "black" if key == "ok" else "white"
 
-            # テスト点灯ボタン
+            _color_map = {"ok": COLOR_OK, "ng": COLOR_NG, "skip": COLOR_WARNING, "busy": COLOR_ACCENT}
+            _fg_map    = {"ok": "black",  "ng": "white",  "skip": "black",        "busy": "black"}
+            active_color = _color_map.get(key, COLOR_ACCENT)
+            active_fg    = _fg_map.get(key, "white")
+
+            # テスト点灯ボタン（空白ピンは無効）
             btn = tk.Button(parent, text="テスト点灯", font=FONT_NORMAL, bg="#546E7A", fg="white", relief="flat", padx=6)
             btn.grid(row=row, column=2, padx=5)
             
@@ -1227,12 +1240,16 @@ class SettingsDialog(tk.Toplevel):
                     b.config(bg="#546E7A", fg="white")
             
             btn.config(command=_toggle_test)
-            Tooltip(btn, f"{label}の物理/仮想ピンをON/OFFトグル点灯テストします。")
+            Tooltip(btn, f"{label}の物理/仮想ピンをON/OFFトグル点灯テストします。空欄の場合は無効です。")
 
         _make_out_row(f_out, "OK出力:", self.v_ok, 0, "ok")
-        Tooltip(f_out.grid_slaves(row=0, column=0)[0], "判定OK時にON信号を出す GPIO ピン番号です。")
+        Tooltip(f_out.grid_slaves(row=0, column=0)[0], "判定OK時にON信号を出す GPIO ピン番号です。空欄で未使用。")
         _make_out_row(f_out, "NG出力:", self.v_ng, 1, "ng")
-        Tooltip(f_out.grid_slaves(row=1, column=0)[0], "判定NG時、またはエラー時にON信号を出す GPIO ピン番号です。")
+        Tooltip(f_out.grid_slaves(row=1, column=0)[0], "判定NG時、またはエラー時にON信号を出す GPIO ピン番号です。空欄で未使用。")
+        _make_out_row(f_out, "SKIP出力:", self.v_skip, 2, "skip")
+        Tooltip(f_out.grid_slaves(row=2, column=0)[0], "判定SKIPパターン時にON信号を出す GPIO ピン番号です。空欄で未使用。")
+        _make_out_row(f_out, "検査中出力:", self.v_busy, 3, "busy")
+        Tooltip(f_out.grid_slaves(row=3, column=0)[0], "トリガー入力から検査完了までの間、ONを出力する GPIO ピン番号です。空欄で未使用。")
 
         # ステータスバー
         outer_st, inner_st = create_card(col_right, "システム状態")
@@ -2190,6 +2207,19 @@ class SettingsDialog(tk.Toplevel):
                 pass
         v_ok_t.trace_add("write", _upd_ok_t)
 
+        r_skip = _row_frame(g2)
+        _lbl(r_skip, "SKIP出力時間:", "SKIP判定後、出力信号をONにし続ける秒数です。")
+        v_skip_t = tk.StringVar(value=str(s.get("skip_output_time", "0.5")))
+        skip_sp = self._spinbox(r_skip, v_skip_t, 0.0, 60.0, 0.1, width=8)
+        skip_sp.pack(side=tk.LEFT)
+        _unit(r_skip, "sec")
+        def _upd_skip_t(*a):
+            try:
+                s["skip_output_time"] = float(v_skip_t.get())
+            except Exception:
+                pass
+        v_skip_t.trace_add("write", _upd_skip_t)
+
         r_ng = _row_frame(g2)
         _lbl(r_ng, "NG出力時間:", "NG判定後の出力時間(秒)。空欄にすると「ブザー停止」ボタンが押されるまでONを保持します。")
         v_ng_t = tk.StringVar(value=str(s.get("ng_output_time", "")))
@@ -2808,14 +2838,18 @@ ctl.!default {{
         # 判定ピンを収集
         for s in self.temp_data["gpio"].get("pattern_pins", []):
             all_pins.append((_get_val(s["pin"]), s["name"]))
-        # 出力ピンを収集
+        # 出力ピンを収集（空白=未使用は重複チェック対象外）
         outputs = self.temp_data["gpio"]["outputs"]
-        all_pins.append((_get_val(outputs["ok"]), "OK出力"))
-        all_pins.append((_get_val(outputs["ng"]), "NG出力"))
+        for key, label in [("ok", "OK出力"), ("ng", "NG出力"), ("skip", "SKIP出力"), ("busy", "検査中出力")]:
+            v = outputs.get(key, "")
+            p = _get_val(v)
+            if p == -1:
+                continue  # 空欄・未設定は重複チェックから除外
+            all_pins.append((p, label))
 
-        # 各ピンを検証
+        # 各ピンを検証（出力ピンの空欄は all_pins に含まれないため、ここでは -1 はトリガー/パターンピンのみ）
         for p, name in all_pins:
-            # 無効な値（空欄・数値でない）はエラー
+            # 無効な値（空欄・数値でない）はエラー（トリガー/パターンピンは必須）
             if p == -1:
                 messagebox.showerror("バリデーションエラー",
                     f"「{name}」のピン番号が未入力または無効です", parent=self)
@@ -2871,12 +2905,30 @@ ctl.!default {{
                 return
 
         # バリデーション前に最新の出力ピン設定を同期
-        try:
-            self.temp_data["gpio"]["outputs"]["ok"] = self.v_ok.get()
-            self.temp_data["gpio"]["outputs"]["ng"] = self.v_ng.get()
-        except tk.TclError:
-            messagebox.showerror("バリデーションエラー", "出力ピンには数値を入力してください", parent=self)
-            return
+        def _pin_str_to_val(s):
+            """空白→None、数値文字列→int"""
+            v = str(s).strip()
+            if v == "":
+                return None
+            try:
+                return int(v)
+            except ValueError:
+                return "INVALID"
+
+        ok_val  = _pin_str_to_val(self.v_ok.get())
+        ng_val  = _pin_str_to_val(self.v_ng.get())
+        skip_val = _pin_str_to_val(self.v_skip.get())
+        busy_val = _pin_str_to_val(self.v_busy.get())
+
+        for label, val in [("OK出力", ok_val), ("NG出力", ng_val), ("SKIP出力", skip_val), ("検査中出力", busy_val)]:
+            if val == "INVALID":
+                messagebox.showerror("バリデーションエラー", f"{label}ピンには半角数字または空欄を入力してください", parent=self)
+                return
+
+        self.temp_data["gpio"]["outputs"]["ok"]   = ok_val if ok_val is not None else ""
+        self.temp_data["gpio"]["outputs"]["ng"]   = ng_val if ng_val is not None else ""
+        self.temp_data["gpio"]["outputs"]["skip"] = skip_val if skip_val is not None else ""
+        self.temp_data["gpio"]["outputs"]["busy"] = busy_val if busy_val is not None else ""
 
         # 各種名称のトリミングとバリデーション (空欄および空白文字のみの設定を防止)
         for i, c in enumerate(self.temp_data["cameras"]):
@@ -2950,7 +3002,7 @@ ctl.!default {{
             messagebox.showwarning("バリデーションエラー", msg, parent=self)
             return
 
-        # ピン重複チェック（トリガー、パターン切替、OK/NG出力、NGリセットピン）
+        # ピン重複チェック（トリガー、パターン切替、OK/NG/SKIP/busy出力、NGリセットピン）
         used_pins = {}
         for t in self.temp_data["gpio"]["triggers"]:
             p = t["pin"]
@@ -2962,16 +3014,20 @@ ctl.!default {{
             if p in used_pins:
                 return messagebox.showerror("エラー", f"ピン {p} が重複しています ({used_pins[p]} と {s.get('name', 'パターンピン')})", parent=self)
             used_pins[p] = f"パターンピン: {s.get('name', 'パターンピン')}"
-        
-        ok_p = self.v_ok.get()
-        if ok_p in used_pins:
-            return messagebox.showerror("エラー", f"OK出力ピン {ok_p} が重複しています ({used_pins[ok_p]})", parent=self)
-        used_pins[ok_p] = "OK出力"
 
-        ng_p = self.v_ng.get()
-        if ng_p in used_pins:
-            return messagebox.showerror("エラー", f"NG出力ピン {ng_p} が重複しています ({used_pins[ng_p]})", parent=self)
-        used_pins[ng_p] = "NG出力"
+        # 出力ピンの重複チェック（空欄=未設定はスキップ）
+        for key, label in [("ok", "OK出力"), ("ng", "NG出力"), ("skip", "SKIP出力"), ("busy", "検査中出力")]:
+            raw = self.temp_data["gpio"]["outputs"].get(key, "")
+            raw_str = str(raw).strip() if raw is not None else ""
+            if raw_str == "":
+                continue
+            try:
+                p = int(raw_str)
+            except ValueError:
+                return messagebox.showerror("エラー", f"{label}ピン番号が無効です。半角数字または空欄にしてください。", parent=self)
+            if p in used_pins:
+                return messagebox.showerror("エラー", f"{label}ピン {p} が重複しています ({used_pins[p]})", parent=self)
+            used_pins[p] = label
 
         reset_str = self.v_reset_pin.get().strip()
         if reset_str:
@@ -3043,8 +3099,16 @@ ctl.!default {{
             used.add(s["pin"])
         if self.v_ok.get() in used or self.v_ng.get() in used:
             return messagebox.showerror("エラー", "出力ピンが重複しています")
-        used.add(self.v_ok.get())
-        used.add(self.v_ng.get())
+        for v in (self.v_ok, self.v_ng, self.v_skip, self.v_busy):
+            raw = str(v.get()).strip()
+            if raw:
+                try:
+                    p = int(raw)
+                    if p in used:
+                        return messagebox.showerror("エラー", f"出力ピン {p} が重複しています")
+                    used.add(p)
+                except ValueError:
+                    pass
 
         reset_str = self.v_reset_pin.get().strip()
         reset_p = None
@@ -3060,7 +3124,12 @@ ctl.!default {{
         test_gpio = {
             "triggers": self.temp_data["gpio"]["triggers"],
             "pattern_pins": self.temp_data["gpio"].get("pattern_pins", []),
-            "outputs": {"ok": self.v_ok.get(), "ng": self.v_ng.get()},
+            "outputs": {
+                "ok":   self.v_ok.get(),
+                "ng":   self.v_ng.get(),
+                "skip": self.v_skip.get(),
+                "busy": self.v_busy.get(),
+            },
             "reset_pin": reset_p
         }
         if hasattr(self.master, "app_instance"):

@@ -82,6 +82,8 @@ class InspectionSystem:
         self.outputs = {}
         self.out_ok = None
         self.out_ng = None
+        self.out_skip = None   # SKIP判定時出力
+        self.out_busy = None   # 検査中（トリガー入力〜完了）出力
         self.ng_off_after_id = None
 
         # サイクル管理用の状態変数
@@ -119,80 +121,130 @@ class InspectionSystem:
     def setup_mock_ui(self):
         """モックモード時の仮想GPIO操作パネル (Windowsデバッグ用)"""
         try:
+            if getattr(self, "mock_root", None) and self.mock_root.winfo_exists():
+                self.mock_root.destroy()
+
             self.mock_root = tk.Toplevel(self.root)
             self.mock_root.title("仮想GPIOパネル")
-            self.mock_root.geometry("400x750")
+            self.mock_root.geometry("400x780")
             self.mock_root.configure(bg=COLOR_BG_MAIN)
             self.mock_root.attributes("-topmost", True)
             self.mock_root.resizable(False, False)
 
-            container = tk.Frame(self.mock_root, bg=COLOR_BG_MAIN, padx=20, pady=20)
-            container.pack(fill=tk.BOTH, expand=True)
+            self.mock_container = tk.Frame(self.mock_root, bg=COLOR_BG_MAIN, padx=20, pady=20)
+            self.mock_container.pack(fill=tk.BOTH, expand=True)
 
-            # --- 入力 (トリガー) ---
-            outer_t, inner_t = create_card(container, "仮想入力 (トリガー)")
-            outer_t.pack(fill=tk.X, pady=(0, 15))
-
-            for t in self.settings.data["gpio"]["triggers"]:
-                btn = tk.Button(inner_t, text=f"{t['name']} (ピン {t['pin']})",
-                                font=FONT_NORMAL, bg=COLOR_BG_INPUT, fg=COLOR_TEXT_MAIN,
-                                activebackground=COLOR_ACCENT, activeforeground="black",
-                                relief="flat", cursor="hand2",
-                                command=lambda p=t['pin']: self._pulse_mock_input(p))
-                btn.pack(fill=tk.X, pady=4)
-                Tooltip(btn, "ボタンを押している間だけ入力がONになります")
-
-            # --- 入力 (パターン決定ピン) ---
-            outer_p, inner_p = create_card(container, "仮想入力 (パターン決定)")
-            outer_p.pack(fill=tk.X, pady=(0, 15))
-
-            self.mock_selectors = {}
-            for s in self.settings.data["gpio"].get("pattern_pins", []):
-                f = tk.Frame(inner_p, bg=COLOR_BG_PANEL)
-                f.pack(fill=tk.X, pady=2)
-                
-                var = tk.BooleanVar(value=MockManager.get_input_state(s['pin']))
-                cb = tk.Checkbutton(f, text=f"{s['name']} (ピン {s['pin']})",
-                                    font=FONT_NORMAL, variable=var, 
-                                    bg=COLOR_BG_PANEL, fg=COLOR_TEXT_MAIN,
-                                    selectcolor=COLOR_BG_INPUT, activebackground=COLOR_BG_PANEL,
-                                    activeforeground=COLOR_TEXT_MAIN, relief="flat",
-                                    command=lambda p=s['pin'], v=var: MockManager.set_input(p, v.get()))
-                cb.pack(side=tk.LEFT)
-                self.mock_selectors[s['pin']] = var
-
-            # --- 出力 (ステータス) ---
-            outer_s, inner_s = create_card(container, "仮想出力")
-            outer_s.pack(fill=tk.X)
-
-            self.mock_indicators = {}
-            for name, pin, color in [("OK出力", self.settings.data["gpio"]["outputs"]["ok"], COLOR_OK),
-                                     ("NG出力", self.settings.data["gpio"]["outputs"]["ng"], COLOR_NG)]:
-                f = tk.Frame(inner_s, bg=COLOR_BG_PANEL)
-                f.pack(fill=tk.X, pady=8)
-                
-                lbl = tk.Label(f, text=name, font=FONT_NORMAL, bg=COLOR_BG_PANEL, 
-                               fg=COLOR_TEXT_MAIN, width=12, anchor="w")
-                lbl.pack(side=tk.LEFT)
-                
-                # インジケータ (外枠と中身)
-                outer_ind = tk.Frame(f, width=24, height=24, bg=COLOR_BG_INPUT, padx=2, pady=2)
-                outer_ind.pack(side=tk.RIGHT)
-                outer_ind.pack_propagate(False)
-
-                ind = tk.Frame(outer_ind, bg="#444")
-                ind.pack(fill=tk.BOTH, expand=True)
-                self.mock_indicators[str(pin)] = (ind, color)
-
-            # 凡例・閉じる
-            low_f = tk.Frame(container, bg=COLOR_BG_MAIN)
-            low_f.pack(fill=tk.X, pady=(20, 0))
-            tk.Label(low_f, text="※Windowsデバッグ専用機能です", 
-                     font=(FONT_FAMILY, 9), bg=COLOR_BG_MAIN, fg=COLOR_TEXT_SUB).pack()
-
+            self._build_mock_ui()
             self._update_mock_ui()
         except Exception as e:
             self.logger.error(f"仮想GPIOパネル初期化エラー: {e}")
+
+    def refresh_mock_ui(self):
+        """設定変更時などに仮想GPIOパネルの内容を再構築する"""
+        try:
+            if getattr(self, "mock_root", None) and self.mock_root.winfo_exists():
+                if hasattr(self, "mock_container"):
+                    for w in self.mock_container.winfo_children():
+                        w.destroy()
+                    self._build_mock_ui()
+        except Exception as e:
+            self.logger.error(f"仮想GPIOパネル更新再構築エラー: {e}")
+
+    def _build_mock_ui(self):
+        """仮想GPIOパネルのカード・ウィジェット群を構築"""
+        container = self.mock_container
+
+        # --- 入力 (トリガー) ---
+        outer_t, inner_t = create_card(container, "仮想入力 (トリガー)")
+        outer_t.pack(fill=tk.X, pady=(0, 15))
+
+        for t in self.settings.data["gpio"]["triggers"]:
+            btn = tk.Button(inner_t, text=f"{t['name']} (ピン {t['pin']})",
+                            font=FONT_NORMAL, bg=COLOR_BG_INPUT, fg=COLOR_TEXT_MAIN,
+                            activebackground=COLOR_ACCENT, activeforeground="black",
+                            relief="flat", cursor="hand2",
+                            command=lambda p=t['pin']: self._pulse_mock_input(p))
+            btn.pack(fill=tk.X, pady=4)
+            Tooltip(btn, "ボタンを押している間だけ入力がONになります")
+
+        # NGリセット入力ボタン（設定されている場合）
+        reset_pin = self.settings.data["gpio"].get("reset_pin")
+        if reset_pin:
+            try:
+                r_num = int(str(reset_pin).strip())
+                if r_num > 0:
+                    btn_rst = tk.Button(inner_t, text=f"NGリセット入力 (ピン {r_num})",
+                                        font=FONT_NORMAL, bg="#546E7A", fg="white",
+                                        activebackground=COLOR_WARNING, activeforeground="black",
+                                        relief="flat", cursor="hand2",
+                                        command=lambda p=r_num: self._pulse_mock_input(p))
+                    btn_rst.pack(fill=tk.X, pady=(4, 0))
+                    Tooltip(btn_rst, "NG出力・ブザーを手動リセットします")
+            except Exception:
+                pass
+
+        # --- 入力 (パターン決定ピン) ---
+        outer_p, inner_p = create_card(container, "仮想入力 (パターン決定)")
+        outer_p.pack(fill=tk.X, pady=(0, 15))
+
+        self.mock_selectors = {}
+        for s in self.settings.data["gpio"].get("pattern_pins", []):
+            f = tk.Frame(inner_p, bg=COLOR_BG_PANEL)
+            f.pack(fill=tk.X, pady=2)
+            
+            var = tk.BooleanVar(value=MockManager.get_input_state(s['pin']))
+            cb = tk.Checkbutton(f, text=f"{s['name']} (ピン {s['pin']})",
+                                font=FONT_NORMAL, variable=var, 
+                                bg=COLOR_BG_PANEL, fg=COLOR_TEXT_MAIN,
+                                selectcolor=COLOR_BG_INPUT, activebackground=COLOR_BG_PANEL,
+                                activeforeground=COLOR_TEXT_MAIN, relief="flat",
+                                command=lambda p=s['pin'], v=var: MockManager.set_input(p, v.get()))
+            cb.pack(side=tk.LEFT)
+            self.mock_selectors[s['pin']] = var
+
+        # --- 出力 (ステータス) ---
+        outer_s, inner_s = create_card(container, "仮想出力 (ステータス)")
+        outer_s.pack(fill=tk.X)
+
+        self.mock_indicators = {}
+        _outputs = self.settings.data["gpio"]["outputs"]
+        _indicator_defs = [
+            ("OK出力",    _outputs.get("ok",   ""), COLOR_OK),
+            ("NG出力",    _outputs.get("ng",   ""), COLOR_NG),
+            ("SKIP出力",  _outputs.get("skip", ""), COLOR_WARNING),
+            ("検査中出力", _outputs.get("busy", ""), COLOR_ACCENT),
+        ]
+        has_out = False
+        for name, pin, color in _indicator_defs:
+            pin_str = str(pin).strip() if pin is not None else ""
+            if pin_str == "":
+                continue
+            has_out = True
+            f = tk.Frame(inner_s, bg=COLOR_BG_PANEL)
+            f.pack(fill=tk.X, pady=6)
+            
+            lbl = tk.Label(f, text=f"{name} (ピン {pin_str})", font=FONT_NORMAL, bg=COLOR_BG_PANEL, 
+                           fg=COLOR_TEXT_MAIN, width=18, anchor="w")
+            lbl.pack(side=tk.LEFT)
+            
+            # インジケータ (外枠と中身)
+            outer_ind = tk.Frame(f, width=24, height=24, bg=COLOR_BG_INPUT, padx=2, pady=2)
+            outer_ind.pack(side=tk.RIGHT)
+            outer_ind.pack_propagate(False)
+
+            ind = tk.Frame(outer_ind, bg="#444")
+            ind.pack(fill=tk.BOTH, expand=True)
+            self.mock_indicators[pin_str] = (ind, color)
+
+        if not has_out:
+            tk.Label(inner_s, text="※出力ピンは設定されていません（空欄）",
+                     font=FONT_NORMAL, bg=COLOR_BG_PANEL, fg=COLOR_TEXT_SUB).pack(pady=8)
+
+        # 凡例・閉じる
+        low_f = tk.Frame(container, bg=COLOR_BG_MAIN)
+        low_f.pack(fill=tk.X, pady=(15, 0))
+        tk.Label(low_f, text="※Windowsデバッグ専用機能です", 
+                 font=(FONT_FAMILY, 9), bg=COLOR_BG_MAIN, fg=COLOR_TEXT_SUB).pack()
 
     def _pulse_mock_input(self, pin):
         """仮想入力を一瞬ONにする"""
@@ -224,7 +276,7 @@ class InspectionSystem:
                     if var.get() != current:
                         var.set(current)
             
-            self.mock_root.after(200, self._update_mock_ui)
+            self.mock_root.after(100, self._update_mock_ui)
         except Exception as e:
             self.logger.error(f"仮想GPIOパネル更新エラー: {e}")
 
@@ -449,9 +501,40 @@ class InspectionSystem:
                 except Exception as e:
                     self.logger.error(f"NGリセット入力ピン初期化失敗: {e}")
 
-            self.out_ok = OutputDevice(data["gpio"]["outputs"]["ok"])
-            self.out_ng = OutputDevice(data["gpio"]["outputs"]["ng"])
-            self.outputs = {"ok": self.out_ok, "ng": self.out_ng}
+            def _init_out(key):
+                raw = data["gpio"]["outputs"].get(key, "")
+                raw_str = str(raw).strip() if raw is not None else ""
+                if raw_str == "":
+                    return None
+                try:
+                    pin_num = int(raw_str)
+                    dev = OutputDevice(pin_num)
+                    self.outputs[key] = dev
+                    return dev
+                except Exception as ex:
+                    self.logger.warning(f"{key}出力ピン初期化失敗 (pin={raw_str}): {ex}")
+                    return None
+
+            self.out_ok = _init_out("ok")
+            self.out_ng = _init_out("ng")
+
+            # SKIP出力・検査中(busy)出力（ピン未設定=空白の場合は None のまま）
+            def _init_optional_out(key):
+                raw = data["gpio"]["outputs"].get(key, "")
+                raw_str = str(raw).strip() if raw is not None else ""
+                if raw_str == "":
+                    return None
+                try:
+                    pin_num = int(raw_str)
+                    dev = OutputDevice(pin_num)
+                    self.outputs[key] = dev
+                    return dev
+                except Exception as ex:
+                    self.logger.warning(f"{key}出力ピン初期化失敗 (pin={raw_str}): {ex}")
+                    return None
+
+            self.out_skip = _init_optional_out("skip")
+            self.out_busy = _init_optional_out("busy")
 
             # Linux環境でのカメラ by_path 自動マイグレーション（未設定の場合に物理USBポートを自動記憶）
             if sys.platform.startswith("linux"):
@@ -1014,8 +1097,9 @@ class InspectionSystem:
                     return -1
 
             target_dev = None
-            # まず起動時に初期化済みの out_ok / out_ng から探す（再初期化不要）
-            for dev in (getattr(self, "out_ok", None), getattr(self, "out_ng", None)):
+            # まず起動時に初期化済みの out_ok / out_ng / out_skip / out_busy から探す（再初期化不要）
+            for dev in (getattr(self, "out_ok", None), getattr(self, "out_ng", None),
+                        getattr(self, "out_skip", None), getattr(self, "out_busy", None)):
                 if dev is not None and _pin_num(dev) == int(pin):
                     target_dev = dev
                     break
@@ -1048,10 +1132,10 @@ class InspectionSystem:
     def reset_test_outputs(self):
         """テスト点灯用に出力したピンをすべて消灯(OFF)にする"""
         try:
-            if getattr(self, "out_ok", None):
-                self.out_ok.off()
-            if getattr(self, "out_ng", None):
-                self.out_ng.off()
+            for attr in ("out_ok", "out_ng", "out_skip", "out_busy"):
+                dev = getattr(self, attr, None)
+                if dev:
+                    dev.off()
             if hasattr(self, "_test_output_devices"):
                 for dev in self._test_output_devices.values():
                     try:
@@ -1283,6 +1367,7 @@ class InspectionSystem:
         self.v_mode.set(self.settings.data["inference"].get("mode", "inspection"))
         self.update_commit_display()
         self.update_mode_ui()
+        self.refresh_mock_ui()
 
     def update_mode_ui(self):
         m = self.v_mode.get()
@@ -1803,6 +1888,13 @@ class InspectionSystem:
         # 検査中フラグを立てる（プレビュー停止）
         self.inspecting = True
 
+        # 検査中(busy)出力をON（検査完了時にOFF）
+        if self.out_busy:
+            try:
+                self.out_busy.on()
+            except Exception:
+                pass
+
         # 1つ目のトリガーが入った時点でその時のセレクター状態でパターンを固定する
         # cycle_active_pat_id が None でも、遅延SKIP中は専用IDが入るため fired_trigs で判定する
         if self.cycle_active_pat_id is None and len(self.cycle_fired_trigs) == 0:
@@ -1955,6 +2047,9 @@ class InspectionSystem:
             if self.out_ok:
                 try: self.out_ok.off()
                 except Exception: pass
+            if self.out_skip:
+                try: self.out_skip.off()
+                except Exception: pass
             if self.out_ng:
                 ng_hold = bool(inference_cfg.get("ng_output_hold", False))
                 ng_time_str = str(inference_cfg.get("ng_output_time", "")).strip()
@@ -1995,6 +2090,9 @@ class InspectionSystem:
             # 撮影モード時は少し長めに完了表示を出し、連続動作を防ぐ
             time.sleep(1)
             # 撮影完了後にプレビューを再開する（inspecting フラグを解除）
+            if self.out_busy:
+                try: self.out_busy.off()
+                except Exception: pass
             self.inspecting = False
             self.update_status("撮影モード 待機中", COLOR_ACCENT)
         elif mode == "inspection":
@@ -2032,17 +2130,22 @@ class InspectionSystem:
         if mode == "inspection":
             ok_time = inference_cfg.get("ok_output_time", 0.5)
             ng_time = inference_cfg.get("ng_output_time", "")
+            skip_time = inference_cfg.get("skip_output_time", 0.5)
             has_ng = "NG" in results
             has_ok = "OK" in results
+            has_skip_only = results and all(r == "SKIP" for r in results)
 
             if has_ng:
                 # 1つでもNGがあれば総合判定NG
                 self.update_status(f"NG検出 ({pat_name})", COLOR_NG)
                 # 1回の検査トリガーで1回のみNG履歴に追加（複数カメラNG時の重複・クリック競合防止）
                 self.add_history(trig_id, commit_num=current_commit_num, commit_str=current_commit_str)
-                # OK出力は確実にOFFにする
+                # OK/SKIP出力は確実にOFFにする
                 if self.out_ok:
                     self.out_ok.off()
+                if self.out_skip:
+                    try: self.out_skip.off()
+                    except Exception: pass
 
                 # --- NG GPIO出力制御 ---
                 if self.out_ng:
@@ -2092,10 +2195,13 @@ class InspectionSystem:
 
                 if "OK" in results:
                     self.update_status(f"OK ({pat_name})", status_color)
-                    # OK出力時には必ずNG出力をオフにする
+                    # OK出力時には必ずNG/SKIP出力をオフにする
                     if self.out_ng:
                         try:
                             self.out_ng.off()
+                        except: pass
+                    if self.out_skip:
+                        try: self.out_skip.off()
                         except: pass
                     if self.out_ok:
                         try:
@@ -2115,9 +2221,29 @@ class InspectionSystem:
                             pygame.mixer.music.load(ok_bp)
                             pygame.mixer.music.play(0)
                         except: pass
-                
-                elif "SKIP" in results:
+
+                elif is_skip or has_skip_only:
                     self.update_status(f"SKIP ({pat_name})", COLOR_BG_PANEL)
+                    if self.out_ok:
+                        try: self.out_ok.off()
+                        except: pass
+                    if self.out_ng:
+                        try: self.out_ng.off()
+                        except: pass
+                    # --- SKIP GPIO出力制御 ---
+                    if self.out_skip:
+                        try:
+                            skip_time_val = float(skip_time) if str(skip_time).strip() else 0.0
+                            if skip_time_val > 0:
+                                self.out_skip.on()
+                                skip_msec = int(skip_time_val * 1000)
+                                def _skip_off():
+                                    try:
+                                        if self.out_skip: self.out_skip.off()
+                                    except: pass
+                                self.root.after(max(10, skip_msec), _skip_off)
+                        except Exception:
+                            pass
 
         # --- サイクル完了判定 ---
         # 1. パターンに設定された「必要なトリガー」を全て消化した場合
@@ -2153,6 +2279,12 @@ class InspectionSystem:
             self.logger.info(f"サイクル継続中 (進捗: {len(self.cycle_fired_trigs)}/{len(required_trig_ids)}, 次待機: {next_trig_name})")
 
         # 検査完了後、検査中フラグを解除してプレビュー再開
+        # 検査中(busy)出力をOFF
+        if self.out_busy:
+            try:
+                self.out_busy.off()
+            except Exception:
+                pass
         self.inspecting = False
 
     def update_status(self, text, color):

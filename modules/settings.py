@@ -37,7 +37,7 @@ class SettingsManager:
                     {"id": "sel_2", "name": "ピン 2", "pin": 6},
                     {"id": "sel_3", "name": "ピン 3", "pin": 13}
                 ],
-                "outputs": {"ok": 16, "ng": 20},
+                "outputs": {"ok": 16, "ng": 20, "skip": "", "busy": ""},
                 "reset_pin": 23
             },
             "patterns": pats,
@@ -57,6 +57,7 @@ class SettingsManager:
                 "ok_output_time": 0.5,
                 "ng_output_time": "",
                 "ng_output_hold": False,
+                "skip_output_time": 0.5,
                 "sahi_enabled": False,
                 "sahi_slice_width": 640,
                 "sahi_slice_height": 640,
