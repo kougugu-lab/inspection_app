@@ -1177,14 +1177,14 @@ class InspectionSystem:
         res_dir = self.get_results_dir()
         dir_ng = res_dir / "images" / "NG"
 
-        # 同コミット番号の全ファイルを対象に絞り込む
+        # 同コミット番号の全ファイルを対象に絞り込む（新フォーマット NG_*_コミット番号_* および旧フォーマット NG_コミット番号_* の両対応）
         commit_str = rec.get("commit_str")
         if not commit_str:
             try:
                 commit_str = f"{int(rec['commit']):04d}"
             except:
                 commit_str = str(rec['commit'])
-        all_imgs = sorted(dir_ng.glob(f"NG_{commit_str}_*"))
+        all_imgs = sorted(set(list(dir_ng.glob(f"NG_*_{commit_str}_*")) + list(dir_ng.glob(f"NG_{commit_str}_*"))))
 
         # 過去のコミットズレバグに対する救済フォールバック（手前のコミット番号を探索）
         if not all_imgs:
@@ -1193,7 +1193,7 @@ class InspectionSystem:
                 is_half = (c_val % 1.0 != 0)
                 prev_val = c_val - (0.5 if is_half else 1.0)
                 fallback_str = self.get_commit_str(commit_val=prev_val)
-                fallback_imgs = sorted(dir_ng.glob(f"NG_{fallback_str}_*"))
+                fallback_imgs = sorted(set(list(dir_ng.glob(f"NG_*_{fallback_str}_*")) + list(dir_ng.glob(f"NG_{fallback_str}_*"))))
                 if fallback_imgs:
                     all_imgs = fallback_imgs
                     self.logger.info(f"NG詳細フォールバック探索で画像を発見: #{commit_str} -> #{fallback_str}")
@@ -1480,11 +1480,11 @@ class InspectionSystem:
                 save_frame = cv2.resize(frame, (w, h))
             except Exception: pass
 
-        # ファイル名を組み立て: (判定結果)_(コミット番号)_(パターン名)_(カメラ名)_(トリガー名)_(信頼度)
+        # ファイル名を組み立て: (判定結果)_(パターン名)_(カメラ名)_(トリガー名)_(コミット番号)_(信頼度)
         b_suffix = f"_{burst_index:02d}" if burst_index is not None else ""
         c_str = commit_str if commit_str is not None else self.get_commit_str()
-        filename = (f"{result_type}_{c_str}_{pattern_name}_"
-                    f"{camera_name}_{trig_name}{b_suffix}_{confidence:.2f}.jpg")
+        filename = (f"{result_type}_{pattern_name}_{camera_name}_{trig_name}_"
+                    f"{c_str}{b_suffix}_{confidence:.2f}.jpg")
 
         # ファイル名に使えない文字を除去
         filename = "".join([c for c in filename if c not in '<>:"/\\|?*'])
@@ -2090,9 +2090,33 @@ class InspectionSystem:
                                             confidence=conf, trig_name=trig_name,
                                             commit_str=current_commit_str)
                     if res_type == "NG":
-                        self.save_result_images(RESULTS_SUBDIR_NG_RAW, raw_frame, cam_name, pat_name,
-                                                confidence=conf, trig_name=trig_name,
-                                                commit_str=current_commit_str)
+                        save_ng_raw = bool(d.get("storage", {}).get("save_ng_raw", True))
+                        if save_ng_raw:
+                            # captured_frames からこのカメラ (cid) の全バースト生フレームを抽出して保存
+                            cam_burst_frames = []
+                            for shot_group in captured_frames:
+                                for c_id, c_name, raw_f in shot_group:
+                                    if c_id == cid:
+                                        cam_burst_frames.append(raw_f)
+                                        break
+                            
+                            if len(cam_burst_frames) > 1:
+                                for b_idx, raw_f in enumerate(cam_burst_frames):
+                                    self.save_result_images(RESULTS_SUBDIR_NG_RAW, raw_f, cam_name, pat_name,
+                                                            confidence=conf, trig_name=trig_name,
+                                                            burst_index=b_idx + 1,
+                                                            commit_str=current_commit_str)
+                            elif cam_burst_frames:
+                                self.save_result_images(RESULTS_SUBDIR_NG_RAW, cam_burst_frames[0], cam_name, pat_name,
+                                                        confidence=conf, trig_name=trig_name,
+                                                        burst_index=None,
+                                                        commit_str=current_commit_str)
+                            else:
+                                # フォールバック: raw_frame を保存
+                                self.save_result_images(RESULTS_SUBDIR_NG_RAW, raw_frame, cam_name, pat_name,
+                                                        confidence=conf, trig_name=trig_name,
+                                                        burst_index=None,
+                                                        commit_str=current_commit_str)
                 self.append_to_csv(pat_name, cam_name, cls_name, det_cnt, res_type, conf, commit_str=current_commit_str)
 
                 # プレビュー表示用のリサイズ & PIL.Image変換 (Tkinter非依存)

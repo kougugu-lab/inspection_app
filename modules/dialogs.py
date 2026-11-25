@@ -654,7 +654,8 @@ class SettingsDialog(tk.Toplevel):
                            "  - 対象クラスを空欄にすると全検出物の合計個数で判定します。",
             "4. 保存・画素数設定": "【概要】画像の質や保存先、保存ルールを決めます。\n"
                          "・撮影解像度: カメラから読み出す際の土台のサイズです。大きいほどAIの精度が上がる可能性がありますが、遅くなります。\n"
-                         "・各判定画像の保存サイズ: 保存時の大きさを決めます。「保存しない」を選ぶと画像が残りません。",
+                         "・各判定画像の保存サイズ: 保存時の大きさを決めます。「保存しない」を選ぶと画像が残りません。\n"
+                         "・NG元画像保存: NG判定時に検出枠なしの元画像（NG_RAW）を全バースト分保存するかどうかを設定します（デフォルト: ON）。",
             "5. システム最適化": "【概要】AIの挙動や画面表示、タイマーの微調整です。\n"
                             "・AIモデルのパス: 推論に使用する学習済みモデルのパスを指定します。NCNN形式の場合、必ずフォルダ名の末尾を `.ncnn` にしてください（例: `best.ncnn`）。\n"
                             "・結果出力先: ログ、CSV、画像一式を保存する親フォルダの場所を絶対パスで指定します。\n"
@@ -1920,6 +1921,26 @@ class SettingsDialog(tk.Toplevel):
         cb_ok, v_ok, opt_ok = _row(inner_c, "OK保存画像", "res_ok", RES_OPTIONS_SAVE, "判定OK時に保存するサイズ。")
         cb_ng, v_ng, opt_ng = _row(inner_c, "NG保存画像", "res_ng", RES_OPTIONS_SAVE, "判定NG時に保存するサイズ。")
         cb_skip, v_skip, opt_skip = _row(inner_c, "スキップ時保存画像", "res_skip", RES_OPTIONS_SAVE, "検査スキップ時に保存するサイズ。")
+
+        # NG_RAW 保存有無チェックボックス
+        f_ng_raw = tk.Frame(inner_c, bg=COLOR_BG_PANEL)
+        f_ng_raw.pack(fill=tk.X, padx=10, pady=(6, 2))
+        v_ng_raw = tk.BooleanVar(value=bool(self.temp_data.get("storage", {}).get("save_ng_raw", True)))
+        cb_ng_raw = tk.Checkbutton(
+            f_ng_raw,
+            text="NG時に元画像（NG_RAW）を保存する",
+            variable=v_ng_raw, font=FONT_NORMAL,
+            bg=COLOR_BG_PANEL, fg=COLOR_TEXT_MAIN,
+            activebackground=COLOR_BG_PANEL, activeforeground=COLOR_TEXT_MAIN,
+            selectcolor=COLOR_BG_INPUT
+        )
+        cb_ng_raw.pack(side=tk.LEFT)
+        Tooltip(cb_ng_raw, "ONにすると、NG判定時に検出枠なしの元画像（全バースト分）を NG_RAW フォルダに保存します（デフォルト: ON）。")
+
+        def _upd_ng_raw(*a):
+            self.temp_data.setdefault("storage", {})["save_ng_raw"] = v_ng_raw.get()
+            self._mark_changed()
+        v_ng_raw.trace_add("write", _upd_ng_raw)
 
         # 分割線
         tk.Frame(inner_c, bg=COLOR_BG_MAIN, height=1).pack(fill=tk.X, padx=10, pady=10)
