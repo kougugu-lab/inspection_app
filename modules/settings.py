@@ -55,7 +55,7 @@ class SettingsManager:
                 "save_skip_in_record": False,
                 "preview_fps": 2,
                 "ok_output_time": 0.5,
-                "ng_output_time": "",
+                "ng_output_time": 0.5,
                 "ng_output_hold": False,
                 "skip_output_time": 0.5,
                 "sahi_enabled": False,

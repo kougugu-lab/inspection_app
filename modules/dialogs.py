@@ -663,7 +663,7 @@ class SettingsDialog(tk.Toplevel):
                             "・重複判定しきい値: 検出した枠同士の重なり具合（重複度）の基準値です。値を下げると重なりが小さくても同一部品と判定し、検出枠をまとめます。\n"
                             "・最大リトライ: 1回のトリガーで何回まで撮り直すか。撮影モードではこの回数分を全て保存します。\n"
                             "・結果表示時間: 判定後、その画像を画面に表示し続ける秒数です。\n"
-                            "・OK/NG/SKIP出力時間: 信号を何秒間出し続けるかです。NGを空欄にするか「ブザー停止まで保持」チェックボックスをONにすると停止ボタンが押されるまで保持します。\n"
+                            "・OK/NG/SKIP出力時間: 信号を何秒間出し続けるかです（0より大きい数値を指定。0.0や空欄は不可）。NG出力は「ブザー停止まで保持」チェックボックスONで停止ボタンまたはリセットピン入力まで保持します。NG出力中にOKやSKIP判定があってもNG出力は解除されません。\n"
                             "・ブザー音パス: 判定時に鳴らす音声ファイルの場所を指定します。\n"
                             "・自動削除有効: 容量上限を超えた際、古い画像から順に自動削除します。CSVログは削除されません。\n"
                             "・最大容量上限: 指定したGB数を超えると削除を開始します。デフォルトはディスクの全容量です。\n"
@@ -2215,48 +2215,42 @@ class SettingsDialog(tk.Toplevel):
 
         _section_title(g2, "▼ 信号出力制御")
 
-        r_ok = _row_frame(g2)
-        _lbl(r_ok, "OK出力時間:", "OK判定後、出力信号をONにし続ける秒数です。")
-        v_ok_t = tk.StringVar(value=str(s.get("ok_output_time", "0.5")))
-        ok_sp = self._spinbox(r_ok, v_ok_t, 0.0, 60.0, 0.1, width=8)
-        ok_sp.pack(side=tk.LEFT)
-        _unit(r_ok, "sec")
-        def _upd_ok_t(*a):
-            try:
-                s["ok_output_time"] = float(v_ok_t.get())
-            except Exception:
-                pass
-        v_ok_t.trace_add("write", _upd_ok_t)
+        def _make_out_time_row(label, tip, key, default_val, unit_text="sec"):
+            row = _row_frame(g2)
+            _lbl(row, label, tip)
+            raw_val = s.get(key, default_val)
+            var = tk.StringVar(value=str(raw_val if raw_val is not None else ""))
+            sp = self._spinbox(row, var, 0.1, 60.0, 0.1, width=8)
+            sp.pack(side=tk.LEFT)
+            _unit(row, unit_text)
 
-        r_skip = _row_frame(g2)
-        _lbl(r_skip, "SKIP出力時間:", "SKIP判定後、出力信号をONにし続ける秒数です。")
-        v_skip_t = tk.StringVar(value=str(s.get("skip_output_time", "0.5")))
-        skip_sp = self._spinbox(r_skip, v_skip_t, 0.0, 60.0, 0.1, width=8)
-        skip_sp.pack(side=tk.LEFT)
-        _unit(r_skip, "sec")
-        def _upd_skip_t(*a):
-            try:
-                s["skip_output_time"] = float(v_skip_t.get())
-            except Exception:
-                pass
-        v_skip_t.trace_add("write", _upd_skip_t)
+            def _upd(*a):
+                self._mark_changed()
+                try:
+                    val = float(var.get().strip())
+                    if val > 0:
+                        s[key] = val
+                except Exception:
+                    pass
 
-        r_ng = _row_frame(g2)
-        _lbl(r_ng, "NG出力時間:", "NG判定後の出力時間(秒)。空欄にすると「ブザー停止」ボタンが押されるまでONを保持します。")
-        v_ng_t = tk.StringVar(value=str(s.get("ng_output_time", "")))
-        ng_sp = self._spinbox(r_ng, v_ng_t, 0.0, 60.0, 0.1, width=8)
-        ng_sp.pack(side=tk.LEFT)
-        _unit(r_ng, "sec（空欄=ブザー停止まで保持）")
-        def _upd_ng_t(*a):
-            val = v_ng_t.get().strip()
-            try:
-                s["ng_output_time"] = float(val) if val else ""
-            except Exception:
-                pass
-        v_ng_t.trace_add("write", _upd_ng_t)
+            var.trace_add("write", _upd)
+            return var, sp
+
+        self.v_ok_t, _ = _make_out_time_row(
+            "OK出力時間:", "OK判定後、出力信号をONにし続ける秒数です（0.0や空欄は不可）。", "ok_output_time", "0.5"
+        )
+        self.v_skip_t, _ = _make_out_time_row(
+            "SKIP出力時間:", "SKIP判定後、出力信号をONにし続ける秒数です（0.0や空欄は不可）。", "skip_output_time", "0.5"
+        )
+        self.v_ng_t, ng_sp = _make_out_time_row(
+            "NG出力時間:",
+            "NG判定後の出力時間(秒)。0.0や空欄は不可（保持チェックON時はブザー停止またはリセットピン入力まで保持）。",
+            "ng_output_time", "0.5", "sec（保持チェックOFF時に有効）"
+        )
 
         r_hold = _row_frame(g2)
         v_hold = tk.BooleanVar(value=bool(s.get("ng_output_hold", False)))
+        self.v_ng_hold = v_hold
         cb_ng_hold = tk.Checkbutton(
             r_hold,
             text="ブザー停止ボタンが押されるまでNG出力を保持する",
@@ -2266,7 +2260,7 @@ class SettingsDialog(tk.Toplevel):
             selectcolor=COLOR_BG_INPUT
         )
         cb_ng_hold.pack(side=tk.LEFT)
-        Tooltip(cb_ng_hold, "ONにすると、NG判定時の信号出力をブザー停止ボタンが押されるまでONのまま保持します。")
+        Tooltip(cb_ng_hold, "ONにすると、NG判定時の信号出力をブザー停止ボタンまたはリセットピン入力があるまでONのまま保持します。")
 
         def _upd_hold(*a):
             val = v_hold.get()
@@ -2913,6 +2907,46 @@ ctl.!default {{
             st_sys["delay_cycles"] = int(delay)
         return True
 
+    def _validate_output_times(self):
+        """出力時間（OK/SKIP/NG）のバリデーション（空欄・数値以外・0.0以下を不可とする）"""
+        s = self.temp_data.setdefault("inference", {})
+        ng_hold = bool(self.v_ng_hold.get()) if hasattr(self, "v_ng_hold") else bool(s.get("ng_output_hold", False))
+
+        checks = [
+            ("OK出力時間", getattr(self, "v_ok_t", None), "ok_output_time", True),
+            ("SKIP出力時間", getattr(self, "v_skip_t", None), "skip_output_time", True),
+            ("NG出力時間", getattr(self, "v_ng_t", None), "ng_output_time", not ng_hold),
+        ]
+        for label, var, key, required in checks:
+            if not required:
+                continue
+            raw = var.get().strip() if var is not None else str(s.get(key, "")).strip()
+            if raw == "":
+                messagebox.showerror(
+                    "バリデーションエラー",
+                    f"{label}が空欄です。0より大きい数値を入力してください。",
+                    parent=self,
+                )
+                return False
+            try:
+                val = float(raw)
+            except ValueError:
+                messagebox.showerror(
+                    "バリデーションエラー",
+                    f"{label}には有効な半角数値を入力してください。",
+                    parent=self,
+                )
+                return False
+            if not (0.0 < val < float("inf")):
+                messagebox.showerror(
+                    "バリデーションエラー",
+                    f"{label}に 0.0 以下の値は入力できません。0より大きい数値（例: 0.5）を入力してください。",
+                    parent=self,
+                )
+                return False
+            s[key] = val
+        return True
+
     def save_and_close(self):
         # SAHI設定のバリデーション (未インストール時の有効化防止)
         if bool(self.temp_data.get("inference", {}).get("sahi_enabled", False)):
@@ -3001,6 +3035,9 @@ ctl.!default {{
             return
 
         if not self._validate_delay_cycles():
+            return
+
+        if not self._validate_output_times():
             return
 
         # 不要なパターンのクリーンアップとピン条件の同期

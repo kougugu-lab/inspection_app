@@ -84,7 +84,10 @@ class InspectionSystem:
         self.out_ng = None
         self.out_skip = None   # SKIP判定時出力
         self.out_busy = None   # 検査中（トリガー入力〜完了）出力
-        self.ng_off_after_id = None
+        self._output_lock = threading.Lock()
+        self._ng_off_timer = None
+        self._ok_off_timer = None
+        self._skip_off_timer = None
 
         # サイクル管理用の状態変数
         self.cycle_active_pat_id = None  # 現在のサイクルで固定されたパターンID
@@ -464,6 +467,7 @@ class InspectionSystem:
         prev_paused = getattr(self, 'preview_paused', False)
         self.preview_paused = True
         try:
+            self._cancel_all_output_timers()
             if hasattr(self, 'inputs'):
                 for d in self.inputs.values():
                     d.close()
@@ -871,6 +875,9 @@ class InspectionSystem:
                     self.mock_root.destroy()
                 except Exception: pass
 
+            # 出力タイマーのクリーンアップ
+            self._cancel_all_output_timers()
+
             # GPIOリソースの解放
             try:
                 for d in getattr(self, 'inputs', {}).values():
@@ -1041,19 +1048,128 @@ class InspectionSystem:
         except Exception as e:
             self.logger.error(f"初期コミット番号設定エラー: {e}")
 
+    def _get_output_lock(self):
+        """出力タイマー排他ロックを取得（未初期化時は遅延生成）"""
+        if not hasattr(self, "_output_lock") or self._output_lock is None:
+            self._output_lock = threading.Lock()
+        return self._output_lock
+
+    def _cancel_timer_locked(self, attr_name):
+        """_output_lock 保持下で指定タイマーをキャンセルする"""
+        t = getattr(self, attr_name, None)
+        if t is not None:
+            try:
+                t.cancel()
+            except Exception:
+                pass
+            setattr(self, attr_name, None)
+
+    def _cancel_all_output_timers(self):
+        """すべてのGPIO出力タイマーをキャンセルする"""
+        with self._get_output_lock():
+            for attr in ("_ng_off_timer", "_ok_off_timer", "_skip_off_timer"):
+                self._cancel_timer_locked(attr)
+
+    def _activate_ok_or_skip_output(self, target, out_dev, duration_sec):
+        """OK または SKIP 出力を指定時間だけ ON にする（NG出力は一切解除しない）"""
+        if not out_dev:
+            return
+        timer_attr = "_ok_off_timer" if target == "ok" else "_skip_off_timer"
+        with self._get_output_lock():
+            self._cancel_timer_locked(timer_attr)
+            try:
+                sec = float(duration_sec)
+            except (TypeError, ValueError):
+                sec = 0.0
+            if sec <= 0:
+                return
+            try:
+                out_dev.on()
+            except Exception:
+                return
+
+            timer_holder = [None]
+
+            def _off_later():
+                with self._get_output_lock():
+                    if getattr(self, timer_attr, None) is not timer_holder[0]:
+                        return
+                    setattr(self, timer_attr, None)
+                    try:
+                        out_dev.off()
+                    except Exception:
+                        pass
+
+            timer = threading.Timer(max(0.01, sec), _off_later)
+            timer.daemon = True
+            timer_holder[0] = timer
+            setattr(self, timer_attr, timer)
+            timer.start()
+
+    def _activate_ng_output(self, inference_cfg):
+        """NG GPIO出力とブザーを起動する。NG出力解除は指定時間経過または stop_buzzer のみで行う"""
+        if self.out_ng:
+            with self._get_output_lock():
+                self._cancel_timer_locked("_ng_off_timer")
+                ng_hold = bool(inference_cfg.get("ng_output_hold", False))
+                if ng_hold:
+                    # 常時出力（ブザー停止ボタンまたはGPIOリセットで手動OFF）
+                    try:
+                        self.out_ng.on()
+                    except Exception:
+                        pass
+                else:
+                    ng_time = inference_cfg.get("ng_output_time", 0.5)
+                    try:
+                        ng_sec = float(str(ng_time).strip())
+                    except (TypeError, ValueError):
+                        ng_sec = 0.5
+                    if ng_sec <= 0:
+                        ng_sec = 0.5
+                    try:
+                        self.out_ng.on()
+                    except Exception:
+                        ng_sec = 0.0
+
+                    if ng_sec > 0:
+                        timer_holder = [None]
+
+                        def _ng_off():
+                            with self._get_output_lock():
+                                if getattr(self, "_ng_off_timer", None) is not timer_holder[0]:
+                                    return
+                                self._ng_off_timer = None
+                                if self.out_ng:
+                                    try:
+                                        self.out_ng.off()
+                                    except Exception:
+                                        pass
+
+                        timer = threading.Timer(max(0.01, ng_sec), _ng_off)
+                        timer.daemon = True
+                        timer_holder[0] = timer
+                        self._ng_off_timer = timer
+                        timer.start()
+
+        # --- ブザー制御 ---
+        bp = inference_cfg.get("buzzer_path", "")
+        if bp and PYGAME_AVAILABLE and os.path.exists(bp):
+            try:
+                _ensure_mixer()
+                pygame.mixer.music.load(bp)
+                pygame.mixer.music.play(-1)
+            except Exception:
+                pass
+
     def stop_buzzer(self):
         """NG出力・ブザーを停止する（画面ボタンクリックまたはGPIOリセット入力）"""
-        if getattr(self, "ng_off_after_id", None):
-            try:
-                self.root.after_cancel(self.ng_off_after_id)
-            except Exception:
-                pass
-            self.ng_off_after_id = None
-        if self.out_ng:
-            try:
-                self.out_ng.off()
-            except Exception:
-                pass
+        with self._get_output_lock():
+            self._cancel_timer_locked("_ng_off_timer")
+            if self.out_ng:
+                try:
+                    self.out_ng.off()
+                except Exception:
+                    pass
         if PYGAME_AVAILABLE and pygame.mixer.get_init():
             try:
                 pygame.mixer.music.stop()
@@ -1117,6 +1233,7 @@ class InspectionSystem:
     def reset_test_outputs(self):
         """テスト点灯用に出力したピンをすべて消灯(OFF)にする"""
         try:
+            self._cancel_all_output_timers()
             for attr in ("out_ok", "out_ng", "out_skip", "out_busy"):
                 dev = getattr(self, attr, None)
                 if dev:
@@ -2029,35 +2146,16 @@ class InspectionSystem:
             self.add_history(trig_id, commit_num=current_commit_num, commit_str=current_commit_str)
             self.append_to_csv(pat_name, "N/A", "映像取得失敗", "0", "NG", 0.0, commit_str=current_commit_str)
 
-            if self.out_ok:
-                try: self.out_ok.off()
-                except Exception: pass
-            if self.out_skip:
-                try: self.out_skip.off()
-                except Exception: pass
-            if self.out_ng:
-                ng_hold = bool(inference_cfg.get("ng_output_hold", False))
-                ng_time_str = str(inference_cfg.get("ng_output_time", "")).strip()
-                if ng_hold or ng_time_str == "":
-                    self.out_ng.on()
-                else:
-                    try:
-                        ng_sec = float(ng_time_str)
-                        if ng_sec > 0:
-                            self.out_ng.on()
-                            ng_msec = int(ng_sec * 1000)
-                            def _ng_off_cap():
-                                if self.out_ng: self.out_ng.off()
-                            self.root.after(max(10, ng_msec), _ng_off_cap)
-                    except ValueError:
-                        pass
-            bp = inference_cfg.get("buzzer_path", "")
-            if bp and PYGAME_AVAILABLE and os.path.exists(bp):
-                try:
-                    _ensure_mixer()
-                    pygame.mixer.music.load(bp)
-                    pygame.mixer.music.play(-1)
-                except Exception: pass
+            with self._get_output_lock():
+                self._cancel_timer_locked("_ok_off_timer")
+                self._cancel_timer_locked("_skip_off_timer")
+                if self.out_ok:
+                    try: self.out_ok.off()
+                    except Exception: pass
+                if self.out_skip:
+                    try: self.out_skip.off()
+                    except Exception: pass
+            self._activate_ng_output(inference_cfg)
 
             # サイクル完了処理はスキップせず通常通り進行させる
             # (以降の "--- 判定処理 ---" は空リストで通過し、GPIO出力はここで済み)
@@ -2138,10 +2236,8 @@ class InspectionSystem:
         #    履歴のコミット番号と保存画像ファイルのコミット番号の完全一致を保証する
         if mode == "inspection":
             ok_time = inference_cfg.get("ok_output_time", 0.5)
-            ng_time = inference_cfg.get("ng_output_time", "")
             skip_time = inference_cfg.get("skip_output_time", 0.5)
             has_ng = "NG" in results
-            has_ok = "OK" in results
             has_skip_only = results and all(r == "SKIP" for r in results)
 
             if has_ng:
@@ -2150,53 +2246,18 @@ class InspectionSystem:
                 # 1回の検査トリガーで1回のみNG履歴に追加（複数カメラNG時の重複・クリック競合防止）
                 self.add_history(trig_id, commit_num=current_commit_num, commit_str=current_commit_str)
                 # OK/SKIP出力は確実にOFFにする
-                if self.out_ok:
-                    self.out_ok.off()
-                if self.out_skip:
-                    try: self.out_skip.off()
-                    except Exception: pass
+                with self._get_output_lock():
+                    self._cancel_timer_locked("_ok_off_timer")
+                    self._cancel_timer_locked("_skip_off_timer")
+                    if self.out_ok:
+                        try: self.out_ok.off()
+                        except Exception: pass
+                    if self.out_skip:
+                        try: self.out_skip.off()
+                        except Exception: pass
 
-                # --- NG GPIO出力制御 ---
-                if self.out_ng:
-                    ng_hold = bool(inference_cfg.get("ng_output_hold", False))
-                    if getattr(self, "ng_off_after_id", None):
-                        try:
-                            self.root.after_cancel(self.ng_off_after_id)
-                        except Exception:
-                            pass
-                        self.ng_off_after_id = None
-
-                    if ng_hold:
-                        # 常時出力（ブザー停止ボタンまたはGPIOリセットで手動OFF）
-                        self.out_ng.on()
-                    else:
-                        ng_time_str = str(ng_time).strip() if ng_time is not None else ""
-                        if ng_time_str == "":
-                            # 空白設定: 常時出力（ブザー停止ボタンまたはGPIOリセットで手動OFF）
-                            self.out_ng.on()
-                        else:
-                            try:
-                                ng_sec = float(ng_time_str)
-                                if ng_sec > 0:
-                                    self.out_ng.on()
-                                    ng_msec = int(ng_sec * 1000)
-                                    def _ng_off():
-                                        if self.out_ng:
-                                            self.out_ng.off()
-                                        self.ng_off_after_id = None
-                                    self.ng_off_after_id = self.root.after(max(10, ng_msec), _ng_off)
-                                # ng_sec <= 0: 出力しない
-                            except ValueError:
-                                pass
-
-                # --- ブザー制御 ---
-                bp = inference_cfg.get("buzzer_path", "")
-                if bp and PYGAME_AVAILABLE and os.path.exists(bp):
-                    try:
-                        _ensure_mixer()
-                        pygame.mixer.music.load(bp)
-                        pygame.mixer.music.play(-1)
-                    except: pass
+                # --- NG GPIO出力 & ブザー制御 ---
+                self._activate_ng_output(inference_cfg)
 
             elif results and all(r in ("OK", "SKIP") for r in results):
                 # 全てOKまたはSKIPならOKステータス（1つでもOKがあればOK色）
@@ -2204,24 +2265,13 @@ class InspectionSystem:
 
                 if "OK" in results:
                     self.update_status(f"OK ({pat_name})", status_color)
-                    # OK出力時には必ずNG/SKIP出力をオフにする
-                    if self.out_ng:
-                        try:
-                            self.out_ng.off()
-                        except: pass
-                    if self.out_skip:
-                        try: self.out_skip.off()
-                        except: pass
-                    if self.out_ok:
-                        try:
-                            self.out_ok.on()
-                            ok_msec = int(ok_time * 1000)
-                            def _ok_off():
-                                try:
-                                    if self.out_ok: self.out_ok.off()
-                                except: pass
-                            self.root.after(max(10, ok_msec), _ok_off)
-                        except: pass
+                    # ※ NG出力は指定時間の経過またはリセットボタン/ピン入力のみで解除するためここでは触らない
+                    with self._get_output_lock():
+                        self._cancel_timer_locked("_skip_off_timer")
+                        if self.out_skip:
+                            try: self.out_skip.off()
+                            except Exception: pass
+                    self._activate_ok_or_skip_output("ok", self.out_ok, ok_time)
 
                     ok_bp = inference_cfg.get("ok_buzzer_path", "")
                     if ok_bp and PYGAME_AVAILABLE and os.path.exists(ok_bp):
@@ -2229,30 +2279,18 @@ class InspectionSystem:
                             _ensure_mixer()
                             pygame.mixer.music.load(ok_bp)
                             pygame.mixer.music.play(0)
-                        except: pass
+                        except Exception:
+                            pass
 
                 elif is_skip or has_skip_only:
                     self.update_status(f"SKIP ({pat_name})", COLOR_BG_PANEL)
-                    if self.out_ok:
-                        try: self.out_ok.off()
-                        except: pass
-                    if self.out_ng:
-                        try: self.out_ng.off()
-                        except: pass
-                    # --- SKIP GPIO出力制御 ---
-                    if self.out_skip:
-                        try:
-                            skip_time_val = float(skip_time) if str(skip_time).strip() else 0.0
-                            if skip_time_val > 0:
-                                self.out_skip.on()
-                                skip_msec = int(skip_time_val * 1000)
-                                def _skip_off():
-                                    try:
-                                        if self.out_skip: self.out_skip.off()
-                                    except: pass
-                                self.root.after(max(10, skip_msec), _skip_off)
-                        except Exception:
-                            pass
+                    # ※ NG出力は指定時間の経過またはリセットボタン/ピン入力のみで解除するためここでは触らない
+                    with self._get_output_lock():
+                        self._cancel_timer_locked("_ok_off_timer")
+                        if self.out_ok:
+                            try: self.out_ok.off()
+                            except Exception: pass
+                    self._activate_ok_or_skip_output("skip", self.out_skip, skip_time)
 
         # --- サイクル完了判定 ---
         # 1. パターンに設定された「必要なトリガー」を全て消化した場合
