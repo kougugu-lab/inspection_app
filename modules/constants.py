@@ -8,11 +8,28 @@ import os
 from pathlib import Path
 
 # --- バージョン ---
-VERSION = "v3.7.4"
+VERSION = "v3.8.2"
 
 # 仕様情報遅延キュー中のサイクル（検査SKIP）を表す内部パターンID
 # None と区別し、2つ目以降のトリガーでパターン再決定されないようにする
 DELAYED_SKIP_PATTERN_ID = "__DELAYED_SKIP__"
+
+# --- 仕様（パターン）の入力方式 ---
+INPUT_MODE_SIGNAL = "signal"  # GPIOピンのON/OFFの組み合わせ（デフォルト）
+INPUT_MODE_QR = "qr"          # QRコード（内容 = パターン名称）
+
+# QR未登録・QRカメラ異常のサイクルを表す内部パターンIDの接頭辞（後ろに連番が付く）
+QR_ERROR_PATTERN_PREFIX = "__QR_ERROR__"
+
+# 画像ファイル名に記録する信頼度の下限（これ未満は 0.00）。判定しきい値とは無関係
+FILENAME_MIN_CONFIDENCE = 0.05
+
+# --- 判定できなかった理由（画面・CSVに記録し、総合判定は必ずNGとする）---
+JUDGE_ERR_NO_FRAME = "映像取得失敗"
+JUDGE_ERR_NO_MODEL = "AIモデル未読込"
+JUDGE_ERR_INFERENCE = "推論エラー"
+JUDGE_ERR_UNEXPECTED = "検査処理エラー"  # 検査中の想定外のエラー（検査スレッドで捕捉）
+JUDGE_ERRORS = (JUDGE_ERR_NO_FRAME, JUDGE_ERR_NO_MODEL, JUDGE_ERR_INFERENCE)
 
 # --- ファイル・パス ---
 SETTINGS_FILE = "inspection_settings.json"

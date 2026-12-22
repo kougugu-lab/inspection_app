@@ -1,4 +1,11 @@
-# hardware.py - GPIO ラッパー・モック
+# hardware.py - GPIO ラッパー・モック・カメラ共通処理
+
+import os
+import sys
+import threading
+
+import cv2
+
 
 class MockManager:
     """全モックデバイスの状態を管理するクラス"""
@@ -88,8 +95,6 @@ class MockInput(MockDevice):
         if self.when_deactivated: self.when_deactivated()
 
 
-import sys
-
 # Windows / macOS / 非Linux 環境では Raspberry Pi の実機 GPIO は存在しないため、
 # 不要な PinFactory 探索や警告ログを完全にスキップして即座にモックを使用する (GPIO_AVAILABLE = False)
 if not sys.platform.startswith("linux"):
@@ -147,3 +152,66 @@ else:
 def is_gpio_available():
     """現在のGPIOの有効状態を返す"""
     return GPIO_AVAILABLE
+
+
+# ---------------------------------------------------------------------------
+# カメラ
+# ---------------------------------------------------------------------------
+def resolve_camera_index(cam_cfg):
+    """Linux環境で物理USBポート(by_path)が現在どの /dev/videoX に割り当てられているか動的に解決する"""
+    if sys.platform.startswith("linux"):
+        b_path = cam_cfg.get("by_path")
+        if b_path and os.path.exists(b_path):
+            try:
+                bname = os.path.basename(os.path.realpath(b_path))
+                if bname.startswith("video") and bname[5:].isdigit():
+                    return int(bname[5:])
+            except Exception:
+                pass
+    try:
+        return int(cam_cfg.get("index", 0))
+    except (ValueError, TypeError):
+        return 0
+
+
+class QRCamera:
+    """QR読取専用カメラ。検査カメラ(caps)とは独立して管理する"""
+
+    def __init__(self, cam_cfg, capture_res="1280x720"):
+        self.index = resolve_camera_index(cam_cfg)
+        self.capture_res = capture_res
+        self._cap = None
+        self._lock = threading.Lock()
+
+    def open(self):
+        """カメラを開く。成功すれば True"""
+        backend = cv2.CAP_V4L2 if sys.platform.startswith("linux") else cv2.CAP_ANY
+        cap = cv2.VideoCapture(self.index, backend)
+        if not cap.isOpened():
+            cap.release()
+            return False
+        w, h = map(int, self.capture_res.split("x"))
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+        with self._lock:
+            self._cap = cap
+        return True
+
+    def read(self, discard_stale=False):
+        """1枚取得する。discard_stale=True なら、溜まっている古い画像を捨ててから取得する"""
+        with self._lock:
+            if self._cap is None:
+                return None
+            if discard_stale:
+                for _ in range(4):
+                    self._cap.grab()
+            ok, frame = self._cap.read()
+            return frame if ok else None
+
+    def close(self):
+        with self._lock:
+            if self._cap is not None:
+                self._cap.release()
+                self._cap = None

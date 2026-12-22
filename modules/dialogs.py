@@ -33,9 +33,11 @@ from .constants import (
     FONT_FAMILY, FONT_NORMAL, FONT_BOLD, FONT_LARGE,
     FONT_SET_TAB, FONT_SET_LBL, FONT_SET_VAL, FONT_BTN_LARGE,
     RES_OPTIONS, RES_OPTIONS_PREVIEW, RES_OPTIONS_SAVE,
-    VALID_BCM_PINS
+    VALID_BCM_PINS, INPUT_MODE_QR, INPUT_MODE_SIGNAL
 )
-from .hardware import DigitalInputDevice, OutputDevice
+from .hardware import DigitalInputDevice, OutputDevice, resolve_camera_index
+from .qr_dialog import QRCameraDialog
+from .qr_reader import INVALID_FILENAME_CHARS, export_qr_images, validate_pattern_names
 from .widgets import create_card, Tooltip, HelpWindow, configure_modal_toplevel, release_modal_toplevel
 
 try:
@@ -586,6 +588,7 @@ class SettingsDialog(tk.Toplevel):
         self.setup_pat()
         self.setup_res()
         self.setup_sys()
+        self._apply_input_mode()
 
         def _on_tab_changed(event):
             selected_tab = nb.select()
@@ -608,6 +611,26 @@ class SettingsDialog(tk.Toplevel):
 
         # Linux/Raspberry Pi (Wayland): 表示完了後に grab（未表示時の grab はクリック不能の原因）
         configure_modal_toplevel(self, parent)
+
+    # ---- 仕様入力方式（信号 / QRコード） ----
+    def _is_qr_mode(self):
+        return self.temp_data["pattern_input"].get("mode", INPUT_MODE_SIGNAL) == INPUT_MODE_QR
+
+    def _active_pattern_pins(self):
+        """現在の方式で使用するパターン切替ピンを返す（QR方式では使用しないため空）"""
+        return [] if self._is_qr_mode() else self.temp_data["gpio"].get("pattern_pins", [])
+
+    def _apply_input_mode(self):
+        """選択中の方式に関係する設定項目だけを表示する"""
+        if self._is_qr_mode():
+            self.card_pattern_pins.pack_forget()
+            self.card_qr_cam.pack(side=tk.BOTTOM, fill=tk.X, padx=20, pady=(0, 10), before=self.card_cams)
+            self.btn_qr_export.pack(fill=tk.X, padx=10, pady=5)
+        else:
+            self.card_pattern_pins.pack(fill=tk.X, pady=10, before=self.card_reset_pin)
+            self.card_qr_cam.pack_forget()
+            self.btn_qr_export.pack_forget()
+        self.on_pat_sel(None)
 
     def on_cancel(self):
         """キャンセル時やウィンドウを閉じた際もプレビュー再開とテスト出力停止を保証する"""
@@ -640,15 +663,18 @@ class SettingsDialog(tk.Toplevel):
                            "・インデックス: カメラの識別番号です。\n"
                            "・表示名: メイン画面や履歴で表示されるカメラの名称です。\n"
                            "・カメラ検索: 接続されているカメラを自動で探し、リストへ追加・自動割り当てします。\n"
-                           "・テストボタン: 現在のインデックスで正常に映るか、ライブ映像で確認できます。",
+                           "・テストボタン: 現在のインデックスで正常に映るか、ライブ映像で確認できます。\n"
+                           "・QR読取カメラ: 仕様入力方式が「QRコード」のときだけ表示されます。検査カメラとは別の機器を選び、「範囲設定・読取テスト」で読取範囲を指定します。",
             "2. GPIOピン設定": "【概要】Raspberry PiのGPIOピンへの配線設定です。\n"
                             "・トリガー: 検査を起動する入力ピンです。リスト上から順に入力待ちとなり、順番通りに入力された場合のみ有効です。\n"
-                            "・パターン判定ピン: どの検査パターンを使うかをピンのON/OFFで決めます。\n"
+                            "・パターン判定ピン: どの検査パターンを使うかをピンのON/OFFで決めます（仕様入力方式が「信号入力」のときだけ表示）。\n"
                             "・出力(OK/NG/SKIP/検査出力): 判定結果や検査中信号を外部装置（SiO等）へ送る出力ピンです（空欄で無効化）。\n"
                             "・40Pin Map: Raspberry Piの配線図を参照できます。クリックでBCM番号を入力できます。",
             "3. パターン設定": "【概要】判定ピンの状態に応じ、AIが「合格」とする条件を定義します。\n"
                            "・名称: 何の検査か分かりやすい名前を付けます。\n"
-                           "・ピン条件: 判定ピンがどのON/OFF状態のときにこのパターンを有効にするかを選びます。\n"
+                           "・ピン条件: 判定ピンがどのON/OFF状態のときにこのパターンを有効にするかを選びます（信号入力のとき）。\n"
+                           "・QRから取得: カメラに写っているQRの内容を名称に入力します（QRコードのとき）。\n"
+                           "・QR画像を一括出力: 全パターンの名称をQR画像(PNG)で出力します。同名ファイルは上書きします（QRコードのとき）。\n"
                            "・判定条件: 各トリガー・各カメラごとに条件を複数設定できます。全ての条件を満たせばOKです。\n"
                            "  - 数字(例:2)=その個数ちょうど検出でOK / 0=未検出でOK\n"
                            "  - 対象クラスを空欄にすると全検出物の合計個数で判定します。",
@@ -657,13 +683,15 @@ class SettingsDialog(tk.Toplevel):
                          "・各判定画像の保存サイズ: 保存時の大きさを決めます。「保存しない」を選ぶと画像が残りません。\n"
                          "・NG元画像保存: NG判定時に検出枠なしの元画像（NG_RAW）を全バースト分保存するかどうかを設定します（デフォルト: ON）。",
             "5. システム最適化": "【概要】AIの挙動や画面表示、タイマーの微調整です。\n"
+                            "・仕様入力方式: 検査パターンを「信号入力」「QRコード」のどちらで判別するかを選びます。\n"
+                            "　QRコードの場合、QRがない対象はSKIP、登録されていない内容のQRはNGになります。\n"
                             "・AIモデルのパス: 推論に使用する学習済みモデルのパスを指定します。NCNN形式の場合、必ずフォルダ名の末尾を `.ncnn` にしてください（例: `best.ncnn`）。\n"
                             "・結果出力先: ログ、CSV、画像一式を保存する親フォルダの場所を絶対パスで指定します。\n"
                             "・判定しきい値: AIの自信がこの数値(0.0~1.0)以上なら「検出した」とみなします。\n"
                             "・重複判定しきい値: 検出した枠同士の重なり具合（重複度）の基準値です。値を下げると重なりが小さくても同一部品と判定し、検出枠をまとめます。\n"
                             "・最大リトライ: 1回のトリガーで何回まで撮り直すか。撮影モードではこの回数分を全て保存します。\n"
                             "・結果表示時間: 判定後、その画像を画面に表示し続ける秒数です。\n"
-                            "・OK/NG/SKIP出力時間: 信号を何秒間出し続けるかです（0より大きい数値を指定。0.0や空欄は不可）。NG出力は「ブザー停止まで保持」チェックボックスONで停止ボタンまたはリセットピン入力まで保持します。NG出力中にOKやSKIP判定があってもNG出力は解除されません。\n"
+                            "・OK/NG/SKIP出力時間: 信号を何秒間出し続けるかです（0より大きい数値を指定。0.0や空欄は不可）。NG出力は「ブザー停止まで保持」チェックボックスONで停止ボタンまたはリセットピン入力まで保持します。NG出力中にOKやSKIP判定があってもNG出力は解除されません。NGブザーも、NG出力と同じ条件で止まります。\n"
                             "・ブザー音パス: 判定時に鳴らす音声ファイルの場所を指定します。\n"
                             "・自動削除有効: 容量上限を超えた際、古い画像から順に自動削除します。CSVログは削除されません。\n"
                             "・最大容量上限: 指定したGB数を超えると削除を開始します。デフォルトはディスクの全容量です。\n"
@@ -806,6 +834,7 @@ class SettingsDialog(tk.Toplevel):
 
         outer, inner = create_card(self.t_cam, "カメラ設定 (1-4台)")
         outer.pack(fill=tk.BOTH, expand=True, padx=20, pady=20)
+        self.card_cams = outer
         self.cam_body = tk.Frame(inner, bg=COLOR_BG_PANEL)
         self.cam_body.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
         f_bottom = tk.Frame(inner, bg=COLOR_BG_PANEL)
@@ -823,7 +852,90 @@ class SettingsDialog(tk.Toplevel):
         Tooltip(btn_scan, "現在PC/ラズパイに接続されている使用可能なカメラ機器を自動認識してプルダウンの選択肢を更新します")
         tk.Label(f_bottom, textvariable=self._scan_status_var, font=FONT_NORMAL,
                  bg=COLOR_BG_PANEL, fg=COLOR_WARNING).pack(side=tk.LEFT, padx=15)
+        self._setup_qr_cam()
         self.refresh_cam()
+
+    def _setup_qr_cam(self):
+        """QR読取カメラの設定カード（QR方式のときだけ表示する）"""
+        cfg = self.temp_data["pattern_input"]
+        self.card_qr_cam, inner = create_card(self.t_cam, "QR読取カメラ")
+        row = tk.Frame(inner, bg=COLOR_BG_PANEL)
+        row.pack(fill=tk.X)
+
+        def _label(text, tip):
+            lbl = tk.Label(row, text=text, font=FONT_SET_VAL, bg=COLOR_BG_PANEL, fg=COLOR_TEXT_MAIN)
+            lbl.pack(side=tk.LEFT, padx=(0, 5))
+            Tooltip(lbl, tip)
+
+        _label("使用カメラ:", "QRコードの読取専用カメラです。検査カメラとは別の機器を選択してください。")
+        cam_cfg = cfg["camera"]
+        cur_idx = resolve_camera_index(cam_cfg)
+        self.v_qr_cam = tk.StringVar(value=next(
+            (dev[1] for dev in self.available_cams if dev[0] == cur_idx),
+            f"[{cur_idx}] カメラ (インデックス {cur_idx})"))
+        self.cb_qr_cam = ttk.Combobox(row, textvariable=self.v_qr_cam, state="readonly",
+                                      values=[dev[1] for dev in self.available_cams],
+                                      font=FONT_SET_VAL, width=26)
+        self.cb_qr_cam.pack(side=tk.LEFT, padx=(0, 15))
+
+        def _upd_cam(*a):
+            for dev in self.available_cams:
+                if dev[1] == self.v_qr_cam.get():
+                    cfg["camera"] = {"index": dev[0], "by_path": dev[2] if len(dev) > 2 else ""}
+                    self._mark_changed()
+                    break
+        self.v_qr_cam.trace_add("write", _upd_cam)
+
+        _label("解像度:", "QR読取カメラの撮影解像度です。検査カメラの撮影解像度とは別に設定できます。\n"
+                          "大きいほど小さなQRを読めますが、読取に時間がかかります。")
+        v_res = tk.StringVar(value=cfg.get("capture_res", "1280x720"))
+        ttk.Combobox(row, textvariable=v_res, state="readonly", values=RES_OPTIONS,
+                     font=FONT_SET_VAL, width=10).pack(side=tk.LEFT, padx=(0, 15))
+
+        def _upd_res(*a):
+            cfg["capture_res"] = v_res.get()
+            self._mark_changed()
+        v_res.trace_add("write", _upd_res)
+
+        _label("制限時間:", "トリガーが入ってからQRを探す最大秒数です。読めた時点で検査に進みます。\n"
+                            "QRがない対象では、この時間だけ待ってからSKIPになります。")
+        self.v_qr_timeout = tk.StringVar(value=str(cfg.get("read_timeout_sec", 1.0)))
+        self._spinbox(row, self.v_qr_timeout, 0.1, 30.0, 0.1, width=5,
+                      key_path="pattern_input.read_timeout_sec").pack(side=tk.LEFT)
+        tk.Label(row, text="sec", font=FONT_SET_VAL, bg=COLOR_BG_PANEL,
+                 fg=COLOR_TEXT_SUB).pack(side=tk.LEFT, padx=(2, 15))
+
+        def _on_roi(roi):
+            cfg["roi"] = roi
+            self._mark_changed()
+        btn = tk.Button(row, text="範囲設定・読取テスト", font=FONT_BTN_LARGE, bg=COLOR_ACCENT,
+                        fg="black", relief="flat", command=lambda: self._open_qr_dialog(on_roi=_on_roi))
+        btn.pack(side=tk.LEFT)
+        Tooltip(btn, "カメラ映像を見ながら、QRを読み取る範囲の指定と読取テストを行います。")
+
+    def _qr_camera_conflict(self):
+        """QR読取カメラが検査カメラと同じ機器なら、その検査カメラ名を返す"""
+        qr_idx = resolve_camera_index(self.temp_data["pattern_input"]["camera"])
+        for c in self.temp_data["cameras"]:
+            if resolve_camera_index(c) == qr_idx:
+                return c.get("name", "") or c["id"]
+        return None
+
+    def _open_qr_dialog(self, on_roi=None, on_text=None):
+        conflict = self._qr_camera_conflict()
+        if conflict:
+            messagebox.showerror(
+                "QR読取カメラ",
+                f"QR読取カメラが検査カメラ「{conflict}」と同じ機器になっています。\n"
+                "カメラタブで別のカメラを選択してください。", parent=self)
+            return
+        # 同じカメラは同時に開けないため、メイン側を閉じる（設定画面を閉じると自動で開き直す）
+        app = getattr(self.master, "app_instance", None)
+        if app is not None:
+            app._close_qr_camera()
+        cfg = self.temp_data["pattern_input"]
+        QRCameraDialog(self, cfg["camera"], cfg["capture_res"], cfg.get("roi"),
+                       on_roi=on_roi, on_text=on_text)
 
     def refresh_cam(self):
         for w in self.cam_body.winfo_children():
@@ -1025,6 +1137,7 @@ class SettingsDialog(tk.Toplevel):
             self.available_cams = cams
             found_str = ", ".join([f"[{c[0]}]" for c in cams])
             self._scan_status_var.set(f"検出機器: {found_str if cams else 'なし'}")
+            self.cb_qr_cam.config(values=[c[1] for c in cams])
             self.refresh_cam()
 
         threading.Thread(target=_do_scan, daemon=True).start()
@@ -1149,6 +1262,7 @@ class SettingsDialog(tk.Toplevel):
         # 判定ピン設定
         outer_s, inner_s = create_card(self.trig_scroll, "パターン切替")
         outer_s.pack(fill=tk.X, pady=10)
+        self.card_pattern_pins = outer_s  # 信号入力方式のときだけ表示
         self.sel_list_f = tk.Frame(inner_s, bg=COLOR_BG_PANEL)
         self.sel_list_f.pack(fill=tk.X)
         btn_add_s = tk.Button(inner_s, text="+ 追加", font=FONT_BTN_LARGE, bg=COLOR_ACCENT, fg="black", relief="flat", command=self.add_sel_pin)
@@ -1158,6 +1272,7 @@ class SettingsDialog(tk.Toplevel):
         # NGリセット入力設定
         outer_r, inner_r = create_card(self.trig_scroll, "NGリセット入力")
         outer_r.pack(fill=tk.X, pady=10)
+        self.card_reset_pin = outer_r
         f_reset = tk.Frame(inner_r, bg=COLOR_BG_PANEL)
         f_reset.pack(fill=tk.X, pady=5)
         
@@ -1515,6 +1630,12 @@ class SettingsDialog(tk.Toplevel):
         tk.Button(left, text="削除", font=FONT_BTN_LARGE, bg=COLOR_NG_MUTED,
                   fg="white", relief="flat",
                   command=self.del_pat).pack(fill=tk.X, padx=10, pady=5)
+        # QR方式のときだけ表示 (_apply_input_mode)
+        self.btn_qr_export = tk.Button(left, text="QR画像を一括出力", font=FONT_BTN_LARGE,
+                                       bg="#546E7A", fg="white", relief="flat",
+                                       command=self.export_qr)
+        Tooltip(self.btn_qr_export, "全パターンの名称をQRコード画像(PNG)として出力します。\n"
+                                    "ファイル名はパターン名称で、同名のファイルは上書きします。")
 
         right_outer, p_body_container = create_card(m, "パターン設定")
         right_outer.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
@@ -1523,6 +1644,32 @@ class SettingsDialog(tk.Toplevel):
         self.refresh_pat_list()
         # 初期表示時に一番上のパターンを選択 (微遅延)
         self.after(100, self._auto_select_first_pat)
+
+    def export_qr(self):
+        """全パターンの名称をQR画像として一括出力する"""
+        names = [self.temp_data["patterns"][pid]["name"].strip()
+                 for pid in self.temp_data["pattern_order"]]
+        if not names:
+            messagebox.showinfo("QR画像出力", "出力するパターンがありません。", parent=self)
+            return
+        error = validate_pattern_names(names)
+        if error:
+            messagebox.showerror("QR画像出力", error, parent=self)
+            return
+        folder = filedialog.askdirectory(title="QR画像の出力先フォルダを選択", parent=self)
+        if not folder:
+            return
+        try:
+            done, failed = export_qr_images(names, folder)
+        except OSError as e:
+            messagebox.showerror("QR画像出力", f"出力先フォルダに書き込めません。\n{e}", parent=self)
+            return
+        if failed:
+            detail = "\n".join(f"・{name}: {err}" for name, err in failed)
+            messagebox.showwarning(
+                "QR画像出力", f"{len(done)}件を出力しました。次の{len(failed)}件は失敗しました:\n{detail}", parent=self)
+        else:
+            messagebox.showinfo("QR画像出力", f"{len(done)}件のQR画像を出力しました。\n{folder}", parent=self)
 
     def _create_pat_scrollable_panel(self, parent):
         """パターン設定専用のスクロールパネル生成（キャンバスへのアクセスを容易にする）"""
@@ -1605,18 +1752,32 @@ class SettingsDialog(tk.Toplevel):
 
         l_name = tk.Label(inner1, text="名称:", font=FONT_SET_VAL, bg=COLOR_BG_PANEL, fg=COLOR_TEXT_MAIN)
         l_name.pack(anchor="w")
-        Tooltip(l_name, "パターンの表示名です。")
+        is_qr = self._is_qr_mode()
+        Tooltip(l_name, "パターンの表示名です。QRコードの内容がこの名称と一致すると、このパターンを使用します。"
+                if is_qr else "パターンの表示名です。")
         vn = tk.StringVar(value=p["name"])
         e_name = self._entry(inner1, vn, key_path=f"patterns.{pid}.name")
         e_name.pack(fill=tk.X, pady=(5, 15))
         vn.trace_add("write", lambda *a: p.update({"name": vn.get()}))
 
-        l_pin = tk.Label(inner1, text="パターン信号条件:", font=FONT_SET_VAL, bg=COLOR_BG_PANEL, fg=COLOR_TEXT_MAIN)
-        l_pin.pack(anchor="w")
-        Tooltip(l_pin, "このパターンを有効にするための入力ピンの状態を指定します。")
-        
-        pins = self.temp_data["gpio"].get("pattern_pins", [])
-        if len(p["pin_condition"]) != len(pins):
+        if is_qr:
+            def _on_qr_text(text):
+                vn.set(text)
+                self.lb_pat.delete(s[0])
+                self.lb_pat.insert(s[0], text)
+                self.lb_pat.selection_set(s[0])
+            btn_qr = tk.Button(inner1, text="QRから取得", font=FONT_BTN_LARGE, bg=COLOR_ACCENT,
+                               fg="black", relief="flat",
+                               command=lambda: self._open_qr_dialog(on_text=_on_qr_text))
+            btn_qr.pack(anchor="w")
+            Tooltip(btn_qr, "QR読取カメラに写っているQRコードの内容を、名称に入力します。")
+        else:
+            l_pin = tk.Label(inner1, text="パターン信号条件:", font=FONT_SET_VAL, bg=COLOR_BG_PANEL, fg=COLOR_TEXT_MAIN)
+            l_pin.pack(anchor="w")
+            Tooltip(l_pin, "このパターンを有効にするための入力ピンの状態を指定します。")
+
+        pins = self._active_pattern_pins()
+        if not is_qr and len(p["pin_condition"]) != len(pins):
             cond = p["pin_condition"]
             if len(cond) < len(pins):
                 cond = cond + [0] * (len(pins) - len(cond))
@@ -2069,6 +2230,33 @@ class SettingsDialog(tk.Toplevel):
             return btn
 
         # =====================================================================
+        # 0. 仕様（パターン）の入力方式
+        # =====================================================================
+        g0 = _make_group(scroll_f, "仕様入力", pady=(16, 6))
+        r_mode = _row_frame(g0)
+        _lbl(r_mode, "仕様入力方式:",
+             "検査パターンを何で判別するかを選びます。\n"
+             "・信号入力: GPIOのパターン切替ピンのON/OFFの組み合わせ\n"
+             "・QRコード: QR読取カメラで読んだ内容と一致する名称のパターン\n"
+             "選択した方式に関係する設定項目だけが各タブに表示されます。")
+        p_in = self.temp_data["pattern_input"]
+        self.v_input_mode = tk.StringVar(
+            value=INPUT_MODE_QR if self._is_qr_mode() else INPUT_MODE_SIGNAL)
+
+        def _upd_mode(*a):
+            p_in["mode"] = self.v_input_mode.get()
+            self._apply_input_mode()
+            self._mark_changed()
+        for text, value in (("信号入力", INPUT_MODE_SIGNAL), ("QRコード", INPUT_MODE_QR)):
+            tk.Radiobutton(
+                r_mode, text=text, value=value, variable=self.v_input_mode,
+                font=FONT_SET_VAL, bg=COLOR_BG_PANEL, fg=COLOR_TEXT_MAIN,
+                activebackground=COLOR_BG_PANEL, activeforeground=COLOR_TEXT_MAIN,
+                selectcolor=COLOR_BG_INPUT, relief="flat"
+            ).pack(side=tk.LEFT, padx=(0, 20))
+        self.v_input_mode.trace_add("write", _upd_mode)
+
+        # =====================================================================
         # 1. AI・推論パラメータ設定
         # =====================================================================
         g1 = _make_group(scroll_f, "AI・推論パラメータ設定", pady=(16, 6))
@@ -2502,7 +2690,7 @@ class SettingsDialog(tk.Toplevel):
         g4 = _make_group(scroll_f, "音声・ブザー設定", pady=(10, 6))
 
         r_bng = _row_frame(g4)
-        _lbl(r_bng, "NG時ブザー音:", "NG判定時に再生する音声ファイルです。空欄で無効。")
+        _lbl(r_bng, "NG時ブザー音:", "NG判定時に再生する音声ファイルです。空欄で無効。NG出力と同じ時間（または停止操作まで）鳴り続けます。")
         vb = tk.StringVar(value=s.get("buzzer_path", ""))
         _entry_w(r_bng, vb, width=35)
         _browse_btn(r_bng, vb, mode="file",
@@ -2851,7 +3039,7 @@ ctl.!default {{
         for t in self.temp_data["gpio"]["triggers"]:
             all_pins.append((_get_val(t["pin"]), t["name"]))
         # 判定ピンを収集
-        for s in self.temp_data["gpio"].get("pattern_pins", []):
+        for s in self._active_pattern_pins():
             all_pins.append((_get_val(s["pin"]), s["name"]))
         # 出力ピンを収集（空白=未使用は重複チェック対象外）
         outputs = self.temp_data["gpio"]["outputs"]
@@ -2882,6 +3070,28 @@ ctl.!default {{
                 return False
             used_pins[p] = name
         
+        return True
+
+    def _validate_qr_settings(self):
+        """QR方式の設定のバリデーション（信号入力方式のときは対象外）"""
+        if not self._is_qr_mode():
+            return True
+        error = validate_pattern_names(
+            [self.temp_data["patterns"][pid]["name"] for pid in self.temp_data["pattern_order"]])
+        conflict = self._qr_camera_conflict()
+        if not error and conflict:
+            error = (f"QR読取カメラが検査カメラ「{conflict}」と同じ機器になっています。\n"
+                     "別のカメラを選択してください。")
+        try:
+            timeout = float(self.v_qr_timeout.get().strip())
+        except ValueError:
+            timeout = 0.0
+        if not error and not (0.0 < timeout <= 30.0):
+            error = "QR読取の制限時間には、0より大きく30以下の数値を入力してください。"
+        if error:
+            messagebox.showerror("バリデーションエラー", error, parent=self)
+            return False
+        self.temp_data["pattern_input"]["read_timeout_sec"] = timeout
         return True
 
     def _validate_delay_cycles(self):
@@ -2947,6 +3157,19 @@ ctl.!default {{
             s[key] = val
         return True
 
+    def _check_filename_chars(self, label, name):
+        """画像ファイル名に使われる名称に、使用できない文字が含まれていないか確認する"""
+        invalid_chars = [char for char in name if char in INVALID_FILENAME_CHARS]
+        if invalid_chars:
+            messagebox.showerror(
+                "バリデーションエラー",
+                f"{label}の名称にファイル名として使用できない文字が含まれています:\n"
+                f"{', '.join(invalid_chars)}",
+                parent=self
+            )
+            return False
+        return True
+
     def save_and_close(self):
         # SAHI設定のバリデーション (未インストール時の有効化防止)
         if bool(self.temp_data.get("inference", {}).get("sahi_enabled", False)):
@@ -2991,6 +3214,8 @@ ctl.!default {{
             if not name:
                 messagebox.showerror("バリデーションエラー", f"カメラ {i+1} の表示名が空です。有効な名前を入力してください。", parent=self)
                 return
+            if not self._check_filename_chars(f"カメラ {i+1} ", name):
+                return
             c["name"] = name
 
         for i, t in enumerate(self.temp_data["gpio"]["triggers"]):
@@ -2998,19 +3223,11 @@ ctl.!default {{
             if not name:
                 messagebox.showerror("バリデーションエラー", f"トリガー {i+1} の名称が空です。有効な名前を入力してください。\n(空白のみの名前は設定できません)", parent=self)
                 return
-            # ファイル名に使用できない文字のチェック
-            invalid_chars = [char for char in name if char in '<>:"/\\|?*']
-            if invalid_chars:
-                messagebox.showerror(
-                    "バリデーションエラー",
-                    f"トリガー {i+1} の名称にファイル名として使用できない文字が含まれています:\n"
-                    f"{', '.join(invalid_chars)}",
-                    parent=self
-                )
+            if not self._check_filename_chars(f"トリガー {i+1} ", name):
                 return
             t["name"] = name
 
-        for i, s in enumerate(self.temp_data["gpio"].get("pattern_pins", [])):
+        for i, s in enumerate(self._active_pattern_pins()):
             name = s.get("name", "").strip()
             if not name:
                 messagebox.showerror("バリデーションエラー", f"パターン切替ピン {i+1} の名称が空です。有効な名前を入力してください。", parent=self)
@@ -3021,6 +3238,8 @@ ctl.!default {{
             name = p.get("name", "").strip()
             if not name:
                 messagebox.showerror("バリデーションエラー", f"パターン 「{pid}」 の名称が空です。有効な名前を入力してください。", parent=self)
+                return
+            if not self._check_filename_chars(f"パターン「{name}」", name):
                 return
             p["name"] = name
 
@@ -3034,6 +3253,9 @@ ctl.!default {{
         if not self.validate_pins():
             return
 
+        if not self._validate_qr_settings():
+            return
+
         if not self._validate_delay_cycles():
             return
 
@@ -3043,9 +3265,9 @@ ctl.!default {{
         # 不要なパターンのクリーンアップとピン条件の同期
         self._sync_pattern_conditions()
 
-        # バリデーション: 全パターンの入力ピン条件が重複していないかチェック
+        # バリデーション: 全パターンの入力ピン条件が重複していないかチェック（信号入力方式のみ）
         pin_map = {} # { tuple_condition: [pattern_names] }
-        for pid in self.temp_data["pattern_order"]:
+        for pid in ([] if self._is_qr_mode() else self.temp_data["pattern_order"]):
             p = self.temp_data["patterns"][pid]
             cond = tuple(p.get("pin_condition", []))
             if cond not in pin_map:
@@ -3067,7 +3289,7 @@ ctl.!default {{
             if p in used_pins:
                 return messagebox.showerror("エラー", f"ピン {p} が重複しています ({used_pins[p]} と {t.get('name', 'トリガー')})", parent=self)
             used_pins[p] = f"トリガー: {t.get('name', 'トリガー')}"
-        for s in self.temp_data["gpio"].get("pattern_pins", []):
+        for s in self._active_pattern_pins():
             p = s["pin"]
             if p in used_pins:
                 return messagebox.showerror("エラー", f"ピン {p} が重複しています ({used_pins[p]} と {s.get('name', 'パターンピン')})", parent=self)
@@ -3151,7 +3373,7 @@ ctl.!default {{
             if t["pin"] in used:
                 return messagebox.showerror("エラー", f"ピン {t['pin']} が重複しています")
             used.add(t["pin"])
-        for s in self.temp_data["gpio"].get("pattern_pins", []):
+        for s in self._active_pattern_pins():
             if s["pin"] in used:
                 return messagebox.showerror("エラー", f"ピン {s['pin']} が重複しています")
             used.add(s["pin"])
@@ -3181,7 +3403,7 @@ ctl.!default {{
 
         test_gpio = {
             "triggers": self.temp_data["gpio"]["triggers"],
-            "pattern_pins": self.temp_data["gpio"].get("pattern_pins", []),
+            "pattern_pins": self._active_pattern_pins(),
             "outputs": {
                 "ok":   self.v_ok.get(),
                 "ng":   self.v_ng.get(),

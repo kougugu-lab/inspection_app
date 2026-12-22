@@ -9,7 +9,7 @@ import os
 import shutil
 from pathlib import Path
 
-from .constants import SETTINGS_FILE
+from .constants import SETTINGS_FILE, INPUT_MODE_SIGNAL
 
 
 class SettingsManager:
@@ -39,6 +39,13 @@ class SettingsManager:
                 ],
                 "outputs": {"ok": 16, "ng": 20, "skip": "", "busy": ""},
                 "reset_pin": 23
+            },
+            "pattern_input": {
+                "mode": INPUT_MODE_SIGNAL,
+                "camera": {"index": 1, "by_path": ""},
+                "capture_res": "1280x720",
+                "roi": [0.15, 0.15, 0.85, 0.85],
+                "read_timeout_sec": 1.0
             },
             "patterns": pats,
             "pattern_order": ["pat_1", "pat_2", "pat_3", "pat_4"],

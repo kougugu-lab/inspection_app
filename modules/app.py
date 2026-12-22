@@ -23,9 +23,15 @@ from .constants import (
     RESULTS_DIR, RESULTS_SUBDIR_NG_RAW, COLOR_BG_MAIN, COLOR_BG_PANEL, COLOR_BG_INPUT,
     COLOR_TEXT_MAIN, COLOR_TEXT_SUB, COLOR_ACCENT, COLOR_OK, COLOR_NG, COLOR_WARNING,
     FONT_BOLD, FONT_LARGE, FONT_HUGE, FONT_NORMAL, FONT_FAMILY, VERSION,
-    DELAYED_SKIP_PATTERN_ID,
+    DELAYED_SKIP_PATTERN_ID, FILENAME_MIN_CONFIDENCE, INPUT_MODE_QR, INPUT_MODE_SIGNAL, QR_ERROR_PATTERN_PREFIX,
+    JUDGE_ERR_INFERENCE, JUDGE_ERR_UNEXPECTED, JUDGE_ERR_NO_FRAME, JUDGE_ERR_NO_MODEL, JUDGE_ERRORS,
 )
-from .hardware import DigitalInputDevice, OutputDevice, is_gpio_available, MockManager
+from .hardware import (
+    DigitalInputDevice, OutputDevice, is_gpio_available, MockManager,
+    QRCamera, resolve_camera_index,
+)
+from .qr_reader import QRReader, find_pattern_by_name
+from .rec_counter import RecCounter, build_rows, expected_targets, rec_folder_name
 from .settings import SettingsManager
 from .widgets import create_card, Tooltip, HelpWindow, TenKeyDialog, get_commit_display_style
 from .dialogs import SettingsDialog
@@ -86,6 +92,7 @@ class InspectionSystem:
         self.out_busy = None   # 検査中（トリガー入力〜完了）出力
         self._output_lock = threading.Lock()
         self._ng_off_timer = None
+        self._ng_buzzer_off_timer = None
         self._ok_off_timer = None
         self._skip_off_timer = None
 
@@ -102,6 +109,12 @@ class InspectionSystem:
         self.inspecting = False           # 検査中フラグ（検査中はプレビュー停止）
         self.settings_open = False        # 設定画面表示中フラグ（設定画面が開いている間は検査を行わない）
 
+        # QRコードによるパターン判別用
+        self.qr_camera = None             # QR読取専用カメラ（QR方式のときだけ開く）
+        self.qr_reader = QRReader()
+        self.qr_errors = {}               # {内部ID: {"label", "detail", "frame"}} 未登録・カメラ異常の記録
+        self._qr_error_seq = 0
+
         self.model = None
         self.sahi_model = None
         self.is_ncnn = False
@@ -109,17 +122,25 @@ class InspectionSystem:
         self.model_lock = threading.Lock()
         self.load_model()
 
+        self.rec_counter = RecCounter()   # 撮影モードで集まった画像の枚数
+        self._rec_place = "hidden"        # 撮影枚数の表示場所 (hidden / panel / preview)
+
         self.setup_hardware()
         self.setup_gui()
 
         # モックモードの場合、仮想GPIOパネルを表示 (Windows環境のみ)
-        if sys.platform == "win32" and not is_gpio_available():
+        if self._is_simulation_mode():
             self.setup_mock_ui()
         
         # 起動時にコミット番号入力を表示 (少し遅らせて他のGUIが整うのを待つ)
         self.root.after(500, self.manual_commit_set_initial)
         # 起動30秒後から容量監視を開始（以降10分おきに自動実行）
         self.root.after(30 * 1000, self._monitor_storage)
+
+    @staticmethod
+    def _is_simulation_mode():
+        """Windowsでの動作テスト（モックモード）かどうか。実機では模擬の検出結果を使わない"""
+        return sys.platform == "win32" and not is_gpio_available()
 
     def setup_mock_ui(self):
         """モックモード時の仮想GPIO操作パネル (Windowsデバッグ用)"""
@@ -186,12 +207,14 @@ class InspectionSystem:
             except Exception:
                 pass
 
-        # --- 入力 (パターン決定ピン) ---
-        outer_p, inner_p = create_card(container, "仮想入力 (パターン決定)")
-        outer_p.pack(fill=tk.X, pady=(0, 15))
-
+        # --- 入力 (パターン決定ピン) ※信号入力方式のときだけ表示 ---
         self.mock_selectors = {}
-        for s in self.settings.data["gpio"].get("pattern_pins", []):
+        selector_pins = []
+        if not self.is_qr_mode():
+            outer_p, inner_p = create_card(container, "仮想入力 (パターン決定)")
+            outer_p.pack(fill=tk.X, pady=(0, 15))
+            selector_pins = self.settings.data["gpio"].get("pattern_pins", [])
+        for s in selector_pins:
             f = tk.Frame(inner_p, bg=COLOR_BG_PANEL)
             f.pack(fill=tk.X, pady=2)
             
@@ -282,19 +305,23 @@ class InspectionSystem:
 
     def load_model(self):
         """設定されたパスからYOLOモデルをロードする (.pt / ncnn フォルダ両対応)"""
+        # 読込に失敗したとき、以前のモデルで判定を続けないよう先に破棄する
+        self.model = None
         self.sahi_model = None
+        fallback = ("シミュレーションモードで動作します。" if self._is_simulation_mode()
+                    else "判定が必要な検査はすべてNGになります。")
         if not YOLO_AVAILABLE:
-            self.logger.warning("ultralytics がインストールされていないため、推論はシミュレーションモードで動作します。")
+            self.logger.warning(f"ultralytics がインストールされていません。{fallback}")
             return
 
         model_path = self.settings.data["inference"].get("model_path")
         if not model_path:
-            self.logger.warning("モデルパスが設定されていません。シミュレーションモードで動作します。")
+            self.logger.warning(f"モデルパスが設定されていません。{fallback}")
             return
 
         path_obj = Path(model_path)
         if not path_obj.exists():
-            self.logger.warning(f"モデルファイルが見つからないため、シミュレーションモードで動作します: {model_path}")
+            self.logger.warning(f"モデルファイルが見つかりません: {model_path}。{fallback}")
             return
 
         # NCNNモデルのフォルダ名要件チェック
@@ -476,6 +503,7 @@ class InspectionSystem:
                     d.close()
             for c in self.caps.values():
                 c.release()
+            self._close_qr_camera()
 
             self.inputs = {}
             self.outputs = {}
@@ -487,8 +515,10 @@ class InspectionSystem:
                 dev.when_activated = lambda i=t["id"]: self.trigger_queue.put(i)
                 self.inputs[t["id"]] = dev
 
-            for s in data["gpio"].get("pattern_pins", []):
-                self.inputs[f"sel_{s['id']}"] = DigitalInputDevice(s["pin"], pull_up=True, bounce_time=0.05)
+            # QR方式ではパターン切替ピンを使わない（他の用途に割り当てられている可能性があるため開かない）
+            if not self.is_qr_mode():
+                for s in data["gpio"].get("pattern_pins", []):
+                    self.inputs[f"sel_{s['id']}"] = DigitalInputDevice(s["pin"], pull_up=True, bounce_time=0.05)
 
             reset_pin = data["gpio"].get("reset_pin")
             if reset_pin:
@@ -549,31 +579,14 @@ class InspectionSystem:
                                 migrated = True
                                 self.logger.info(f"カメラ '{c.get('name')}' の物理USBポート(by_path)を自動登録しました: {c['by_path']}")
                     if migrated:
-                        self.settings.save()
+                        self.settings.save_settings()
 
             cap_res = data["storage"]["capture_res"]
-
-            def _resolve_camera_index(cam_cfg):
-                """Linux環境で物理USBポート(by_path)が現在どの /dev/videoX に割り当てられているか動的に解決する"""
-                if sys.platform.startswith("linux"):
-                    b_path = cam_cfg.get("by_path")
-                    if b_path and os.path.exists(b_path):
-                        try:
-                            real_p = os.path.realpath(b_path)
-                            bname = os.path.basename(real_p)
-                            if bname.startswith("video") and bname[5:].isdigit():
-                                return int(bname[5:])
-                        except Exception:
-                            pass
-                try:
-                    return int(cam_cfg.get("index", 0))
-                except (ValueError, TypeError):
-                    return 0
 
             def _open_camera(c, cap_res):
                 """カメラを並列で開く (起動時間短縮 & 物理USBポート永続固定)"""
                 try:
-                    target_idx = _resolve_camera_index(c)
+                    target_idx = resolve_camera_index(c)
                     backend = cv2.CAP_V4L2 if sys.platform.startswith('linux') else cv2.CAP_ANY
                     cap = cv2.VideoCapture(target_idx, backend)
                     if cap and cap.isOpened():
@@ -593,6 +606,8 @@ class InspectionSystem:
             # 複数カメラを並列オープン
             cam_threads = [threading.Thread(target=_open_camera, args=(c, cap_res), daemon=True)
                            for c in data["cameras"]]
+            if self.is_qr_mode():
+                cam_threads.append(threading.Thread(target=self._open_qr_camera, daemon=True))
             for t in cam_threads:
                 t.start()
             for t in cam_threads:
@@ -616,6 +631,157 @@ class InspectionSystem:
             if p.get("pin_condition") == st:
                 return pid
         return None
+
+    # ------------------------------------------------------------------
+    # QRコードによるパターン判別
+    # ------------------------------------------------------------------
+    def is_qr_mode(self):
+        """仕様入力方式がQRコードかどうか"""
+        return self.settings.data.get("pattern_input", {}).get("mode", INPUT_MODE_SIGNAL) == INPUT_MODE_QR
+
+    def _open_qr_camera(self):
+        cfg = self.settings.data["pattern_input"]
+        try:
+            cam = QRCamera(cfg.get("camera", {}), cfg.get("capture_res", "1280x720"))
+            if cam.open():
+                self.qr_camera = cam
+                self.logger.info(f"QR読取カメラ(インデックス {cam.index})を初期化しました")
+            else:
+                self.logger.error(f"QR読取カメラ(インデックス {cam.index})を開けませんでした")
+        except Exception as e:
+            self.logger.error(f"QR読取カメラ初期化エラー: {e}")
+
+    def _close_qr_camera(self):
+        cam = getattr(self, "qr_camera", None)
+        self.qr_camera = None
+        if cam is not None:
+            cam.close()
+
+    def resolve_current_pattern(self):
+        """
+        設定中の仕様入力方式で現在のパターンを判別する。
+        戻り値: パターンID / None（該当なし・QRなし = SKIP） / QRエラーの内部ID（NG）
+
+        判別中に想定外のエラーが起きた場合もQRエラーと同じ扱いにする。
+        遅延キューに必ず1件積むことで、以降のワークとパターンの対応がずれないようにする。
+        """
+        try:
+            return self._resolve_pattern_by_input()
+        except Exception:
+            self.logger.exception("パターン判別中に想定外のエラーが発生しました")
+            return self._register_qr_error("パターン判別エラー", "パターン判別エラー", None)
+
+    def _resolve_pattern_by_input(self):
+        if not self.is_qr_mode():
+            return self.get_current_pattern()
+
+        text, frame, camera_ok = self._read_qr_text()
+        if not camera_ok:
+            self.logger.error("QR読取カメラから映像を取得できません")
+            self._show_qr_result("カメラ異常", COLOR_NG)
+            return self._register_qr_error("QRカメラ異常", "QRカメラ異常", None)
+        if not text:
+            # QRが無い対象もあるため、エラーにせずSKIPとする
+            self.logger.info("QRコードなし（SKIP扱い）")
+            self._show_qr_result("なし", COLOR_TEXT_SUB)
+            return None
+
+        pid = find_pattern_by_name(self.settings.data, text)
+        if pid is None:
+            self.logger.warning(f"未登録のQRコードを読み取りました: {text}")
+            self._show_qr_result(f"未登録 {text}", COLOR_NG)
+            return self._register_qr_error("QR未登録", f"QR未登録: {text}", frame)
+
+        self.logger.info(f"QRコード読取: {text}")
+        self._show_qr_result(text, COLOR_OK)
+        return pid
+
+    def _read_qr_text(self):
+        """
+        制限時間内で、新しい画像を取り直しながらQRを読む。
+        戻り値: (読取文字列 or None, 読み取った画像, カメラから映像を取得できたか)
+        """
+        cfg = self.settings.data["pattern_input"]
+        cam = self.qr_camera
+        if cam is None:
+            return None, None, False
+
+        roi = cfg.get("roi")
+        deadline = time.monotonic() + float(cfg.get("read_timeout_sec", 1.0))
+        got_frame = False
+        try:
+            while True:
+                frame = cam.read(discard_stale=not got_frame)
+                if frame is not None:
+                    got_frame = True
+                    text, _ = self.qr_reader.read_qr(frame, roi, deadline)
+                    if text:
+                        return text, frame, True
+                else:
+                    time.sleep(0.02)
+                if time.monotonic() >= deadline:
+                    return None, None, got_frame
+        except Exception as e:
+            self.logger.error(f"QR読取エラー: {e}")
+            return None, None, False
+
+    def _register_qr_error(self, label, detail, frame):
+        """
+        QRエラーを記録し、内部IDを返す。
+        遅延キューを通っても該当車と対応するよう、読取内容と画像はIDに紐付けておく。
+        """
+        self._qr_error_seq += 1
+        err_id = f"{QR_ERROR_PATTERN_PREFIX}{self._qr_error_seq}"
+        self.qr_errors[err_id] = {"label": label, "detail": detail, "frame": frame}
+
+        # 遅延適用時はNG出力が後のサイクルになるため、読取時点ではブザーと画面表示だけで知らせる
+        d = self.settings.data
+        if (float(d.get("system", {}).get("delay_cycles", 0)) > 0
+                and d["inference"].get("mode", "inspection") == "inspection"):
+            self._play_ng_buzzer(d["inference"])
+        return err_id
+
+    def _get_qr_error(self, pat_id):
+        """内部IDに対応するQRエラーを返す。QRエラーでなければ None"""
+        if not isinstance(pat_id, str) or not pat_id.startswith(QR_ERROR_PATTERN_PREFIX):
+            return None
+        return self.qr_errors.get(pat_id) or {"label": "QR未登録", "detail": "QR未登録", "frame": None}
+
+    def _prune_qr_errors(self):
+        """今後使われないQRエラーの記録（画像）を破棄する"""
+        in_use = set(self.delay_pattern_queue) | {self.cycle_active_pat_id, self.door_latch_pat_id}
+        for err_id in [k for k in self.qr_errors if k not in in_use]:
+            self.qr_errors.pop(err_id, None)
+
+    def _save_unregistered_qr_image(self, qr_error, trig_name, commit_str):
+        """
+        未登録QRの画像を保存する。NG履歴の検索条件 (NG_*_コミット番号_*) に合う名前で
+        NGフォルダに置くため、履歴のダブルクリックで検査画像と一緒に表示される。
+        """
+        frame = qr_error.get("frame")
+        if frame is None:
+            return
+        name = f"NG_{qr_error['label']}_QRカメラ_{trig_name}_{commit_str}_0.00.jpg"
+        name = "".join(c for c in name if c not in '<>:"/\\|?*')
+        path = self.get_results_dir() / "images" / "NG" / name
+
+        def _write():
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)).save(path, quality=95)
+                self.logger.info(f"保存成功: {name}")
+            except Exception as e:
+                self.logger.error(f"未登録QR画像の保存失敗: {e}")
+        threading.Thread(target=_write, daemon=True).start()
+
+    def _show_qr_result(self, text, color):
+        """操作パネルに直近のQR読取結果を表示する（検査スレッドから呼ばれる）"""
+        self.root.after(0, lambda: self.lbl_input_mode.config(text=f"QR: {text}", fg=color))
+
+    def update_input_mode_ui(self):
+        """操作パネルの仕様入力方式の表示を初期状態にする"""
+        text = "QR: 待機中" if self.is_qr_mode() else "仕様入力: 信号"
+        self.lbl_input_mode.config(text=text, fg=COLOR_TEXT_SUB)
 
     # ------------------------------------------------------------------
     # GUI
@@ -674,6 +840,7 @@ class InspectionSystem:
             self.settings.data["inference"]["mode"] = m
             self.settings.save_settings()
             self.update_mode_ui()
+            self.update_rec_count_ui()
 
         self.btn_insp = tk.Button(mode_frm, text="検査モード", font=FONT_BOLD,
                                   width=12, relief="flat",
@@ -759,6 +926,12 @@ class InspectionSystem:
         self.btn_queue.pack(side=tk.LEFT, padx=(5, 0), fill=tk.Y)
         Tooltip(self.btn_queue, "遅延適用される待機中のパターン一覧を表示します")
 
+        # 仕様入力方式と、直近のQR読取結果（切替は詳細設定のシステムタブで行う）
+        self.lbl_input_mode = tk.Label(pnl, text="", font=FONT_NORMAL, anchor="w", justify=tk.LEFT,
+                                       wraplength=370, bg=COLOR_BG_PANEL, fg=COLOR_TEXT_SUB)
+        self.lbl_input_mode.pack(fill=tk.X, padx=10, pady=(4, 0))
+        self.update_input_mode_ui()
+
         # --- 操作ボタンエリア（下端に積み上げ配置） ---
         bottom_frm = tk.Frame(pnl, bg=COLOR_BG_PANEL)
         bottom_frm.pack(side=tk.BOTTOM, fill=tk.X, pady=(5, 5))
@@ -782,12 +955,13 @@ class InspectionSystem:
                   fg="white", relief="flat", command=self.open_results_folder).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 0))
 
         # --- NG履歴エリア（残りスペースを可変長で埋める） ---
-        lbl_history_title = tk.Label(pnl, text="NG履歴 (ダブルクリックで確認)", font=FONT_BOLD,
-                                     bg=COLOR_BG_PANEL, fg=COLOR_TEXT_SUB)
-        lbl_history_title.pack(side=tk.TOP, pady=(10, 2))
+        self.lbl_history_title = tk.Label(pnl, text="NG履歴 (ダブルクリックで確認)", font=FONT_BOLD,
+                                          bg=COLOR_BG_PANEL, fg=COLOR_TEXT_SUB)
+        self.lbl_history_title.pack(side=tk.TOP, pady=(10, 2))
 
         h_frm = tk.Frame(pnl, bg=COLOR_BG_PANEL)
         h_frm.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=(0, 5))
+        self.history_frm = h_frm
 
         self.lb_history = tk.Listbox(h_frm, font=(FONT_FAMILY, 14),
                                      bg=COLOR_BG_INPUT, fg=COLOR_TEXT_MAIN,
@@ -800,6 +974,29 @@ class InspectionSystem:
         sb = tk.Scrollbar(h_frm, orient=tk.VERTICAL, command=self.lb_history.yview)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
         self.lb_history.config(yscrollcommand=sb.set)
+
+        # --- 撮影枚数エリア（撮影モード中だけ表示。場所は _place_rec_count で決める） ---
+        self.rec_frm = tk.Frame(main, bg=COLOR_BG_PANEL)
+        self.lbl_rec_title = tk.Label(self.rec_frm, text="撮影枚数 (集計中)", font=FONT_BOLD,
+                                      bg=COLOR_BG_PANEL, fg=COLOR_TEXT_SUB)
+        self.lbl_rec_title.pack(side=tk.TOP, pady=(0, 2))
+        # 幅は配置場所に合わせて広げ、長い名称は折り返す
+        self.txt_rec_count = tk.Text(self.rec_frm, font=FONT_NORMAL, width=1, height=1, wrap=tk.CHAR,
+                                     bg=COLOR_BG_INPUT, fg=COLOR_TEXT_MAIN, relief="flat",
+                                     padx=4, pady=4, cursor="arrow", takefocus=0,
+                                     tabs=(66, "right", 74, "left"), state=tk.DISABLED)
+        self.txt_rec_count.tag_configure("row", lmargin2=74, spacing3=4)
+        self.txt_rec_count.tag_configure("count", foreground=COLOR_ACCENT)
+        self.txt_rec_count.tag_configure("zero", foreground=COLOR_WARNING)
+        self.txt_rec_count.tag_configure("sub", foreground=COLOR_TEXT_SUB)
+        sb_rec = tk.Scrollbar(self.rec_frm, orient=tk.VERTICAL, command=self.txt_rec_count.yview)
+        sb_rec.pack(side=tk.RIGHT, fill=tk.Y)
+        self.txt_rec_count.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.txt_rec_count.config(yscrollcommand=sb_rec.set)
+        self._pnl, self._pnl_bottom = pnl, bottom_frm
+        # 画面サイズの変更後、パネル内の配置が確定してから表示場所を決める
+        pnl.bind("<Configure>", lambda e: self.root.after(50, self._place_rec_count))
+        self.update_rec_count_ui()
 
         # アプリインスタンスの保持とループ開始
         self.root.app_instance = self
@@ -852,6 +1049,8 @@ class InspectionSystem:
                 pat = patterns.get(pid)
                 if pid is None:
                     pat_name = "（未確定 / SKIP）"
+                elif self._get_qr_error(pid):
+                    pat_name = f"（{self._get_qr_error(pid)['detail']}）"
                 elif pat:
                     pat_name = pat.get("name", pid)
                 else:
@@ -891,6 +1090,7 @@ class InspectionSystem:
             try:
                 for c in getattr(self, 'caps', {}).values():
                     c.release()
+                self._close_qr_camera()
             except Exception as e:
                 self.logger.error(f"カメラ解放エラー: {e}")
 
@@ -970,6 +1170,8 @@ class InspectionSystem:
                         file_size = f.stat().st_size
                         f_name = f.name
                         f.unlink()
+                        if f.parent.parent == images_dir / "REC":
+                            self.rec_counter.discard(f.parent.name, f_name)
                         total_size -= file_size
                         deleted_count += 1
 
@@ -981,6 +1183,7 @@ class InspectionSystem:
                         self.logger.warning(f"[容量監視] 削除失敗: {f.name} - {e}")
 
                 if deleted_count > 0:
+                    self._request_rec_count_refresh()
                     self.logger.info(
                         f"[容量監視] {deleted_count} 件の画像を削除完了。"
                         f" (削除範囲: {first_deleted} ～ {last_deleted})。"
@@ -1106,26 +1309,30 @@ class InspectionSystem:
             setattr(self, timer_attr, timer)
             timer.start()
 
+    @staticmethod
+    def _get_ng_output_sec(inference_cfg):
+        """NG信号とNGブザーを出す秒数を返す。停止操作まで保持する設定なら None"""
+        if bool(inference_cfg.get("ng_output_hold", False)):
+            return None
+        try:
+            sec = float(str(inference_cfg.get("ng_output_time", 0.5)).strip())
+        except (TypeError, ValueError):
+            sec = 0.5
+        return sec if 0 < sec < float("inf") else 0.5
+
     def _activate_ng_output(self, inference_cfg):
         """NG GPIO出力とブザーを起動する。NG出力解除は指定時間経過または stop_buzzer のみで行う"""
         if self.out_ng:
             with self._get_output_lock():
                 self._cancel_timer_locked("_ng_off_timer")
-                ng_hold = bool(inference_cfg.get("ng_output_hold", False))
-                if ng_hold:
+                ng_sec = self._get_ng_output_sec(inference_cfg)
+                if ng_sec is None:
                     # 常時出力（ブザー停止ボタンまたはGPIOリセットで手動OFF）
                     try:
                         self.out_ng.on()
                     except Exception:
                         pass
                 else:
-                    ng_time = inference_cfg.get("ng_output_time", 0.5)
-                    try:
-                        ng_sec = float(str(ng_time).strip())
-                    except (TypeError, ValueError):
-                        ng_sec = 0.5
-                    if ng_sec <= 0:
-                        ng_sec = 0.5
                     try:
                         self.out_ng.on()
                     except Exception:
@@ -1151,20 +1358,63 @@ class InspectionSystem:
                         self._ng_off_timer = timer
                         timer.start()
 
-        # --- ブザー制御 ---
+        self._play_ng_buzzer(inference_cfg)
+
+    def _play_ng_buzzer(self, inference_cfg):
+        """NGブザーを鳴らす。止まる条件はNG信号と同じ（指定時間の経過または stop_buzzer のみ）"""
         bp = inference_cfg.get("buzzer_path", "")
-        if bp and PYGAME_AVAILABLE and os.path.exists(bp):
+        if not (bp and PYGAME_AVAILABLE and os.path.exists(bp)):
+            return
+        with self._get_output_lock():
+            self._cancel_timer_locked("_ng_buzzer_off_timer")
             try:
                 _ensure_mixer()
+                pygame.mixer.stop()  # OK音が残っていれば止める
                 pygame.mixer.music.load(bp)
                 pygame.mixer.music.play(-1)
-            except Exception:
-                pass
+            except Exception as e:
+                self.logger.error(f"NGブザーを再生できませんでした: {bp} - {e}")
+                return
+
+            ng_sec = self._get_ng_output_sec(inference_cfg)
+            if ng_sec is None:
+                return
+            timer_holder = [None]
+
+            def _buzzer_off():
+                with self._get_output_lock():
+                    if getattr(self, "_ng_buzzer_off_timer", None) is not timer_holder[0]:
+                        return
+                    self._ng_buzzer_off_timer = None
+                    try:
+                        if pygame.mixer.get_init():
+                            pygame.mixer.music.stop()
+                    except Exception as e:
+                        self.logger.error(f"NGブザーを停止できませんでした: {e}")
+
+            timer = threading.Timer(max(0.01, ng_sec), _buzzer_off)
+            timer.daemon = True
+            timer_holder[0] = timer
+            self._ng_buzzer_off_timer = timer
+            timer.start()
+
+    def _play_ok_buzzer(self, inference_cfg):
+        """OK音を1回鳴らす。NGブザーを止めないよう、別のチャンネルで重ねて再生する"""
+        bp = inference_cfg.get("ok_buzzer_path", "")
+        if not (bp and PYGAME_AVAILABLE and os.path.exists(bp)):
+            return
+        try:
+            _ensure_mixer()
+            pygame.mixer.stop()  # 前回のOK音が残っていれば止める（NGブザーには影響しない）
+            pygame.mixer.Sound(bp).play()
+        except Exception as e:
+            self.logger.error(f"OK音を再生できませんでした: {bp} - {e}")
 
     def stop_buzzer(self):
         """NG出力・ブザーを停止する（画面ボタンクリックまたはGPIOリセット入力）"""
         with self._get_output_lock():
             self._cancel_timer_locked("_ng_off_timer")
+            self._cancel_timer_locked("_ng_buzzer_off_timer")
             if self.out_ng:
                 try:
                     self.out_ng.off()
@@ -1173,6 +1423,7 @@ class InspectionSystem:
         if PYGAME_AVAILABLE and pygame.mixer.get_init():
             try:
                 pygame.mixer.music.stop()
+                pygame.mixer.stop()
             except Exception:
                 pass
         self.logger.info("NG出力・ブザーを停止しました（手動/GPIOリセット）")
@@ -1429,10 +1680,10 @@ class InspectionSystem:
     def show_main_help(self):
         help_data = {
             "概要": "AIを用いた部品の欠落・個数検査システムです。\n\n【基本的な流れ】\n1. 設定画面でカメラや判定条件を整える。\n2. コミット番号を設定する。\n3. トリガー待ち状態になります。設定された順序（上から順）でトリガーが入ると、撮影・判定が行われます。",
-            "検査モード": "自動判定を行う通常モードです。\n・トリガーが順番通りに入ると判定が開始されます。\n・設定された条件（個数など）を満たせばOK信号を出力します。\n・判定結果（OK/NG/SKIP）フォルダに画像を自動保存します。",
-            "撮影モード": "判定を行わず、画像を収集するモードです。\n・リトライ回数分の画像を全て保存し、学習用データの収集に使用します。",
+            "検査モード": "自動判定を行う通常モードです。\n・トリガーが順番通りに入ると判定が開始されます。\n・設定された条件（個数など）を満たせばOK信号を出力します。\n・判定結果（OK/NG/SKIP）フォルダに画像を自動保存します。\n・カメラの映像が取れない、AIモデルを読み込めないなど、正しく判定できないときは必ずNGになります。画面に表示された原因を確認してください。",
+            "撮影モード": "判定を行わず、画像を収集するモードです。\n・リトライ回数分の画像を全て保存し、学習用データの収集に使用します。\n・仕様・カメラ・トリガーごとに集まった枚数を、少ない順で表示します（場所は操作パネルのNG履歴の位置。画面が小さいときはカメラプレビューの下）。\n・枚数はフォルダ内の画像の数です。画像を移動・削除したときは「撮影モード」ボタンを押すと数え直します。",
             "コミット番号": "ファイル名に含まれる管理番号です。\n・1サイクル（全トリガー完了）ごとに自動で+1されます。\n・「番号入力」から手動設定も可能です。\n・ドアライン対応: 設定局→システムタブで「0.5刻み」を有効にすると、コミット番号が0.5刻みで進みます（テンキーの「.5」ボタンで小数入力可能）。",
-            "NG履歴とお知らせ": "最近のNG判定が簡易表示されます。\n・ダブルクリックで画像を確認できます。\n・ステータスバーには現在の「撮影中」「検査中」などの状態が表示されます。",
+            "NG履歴とお知らせ": "最近のNG判定が簡易表示されます。\n・ダブルクリックで画像を確認できます。\n・ステータスバーには現在の「撮影中」「検査中」などの状態が表示されます。\n・NG信号とNGブザーは、設定した時間が経過するか「ブザー停止」を押すまで続きます。次の検査がOKになっても止まりません。",
             "AI判定設定": "設定局→システムタブで変更できます。\n・「判定しきい値」: AIの自信度がこの値以上なら「検出した」とみなします。\n・「重複判定しきい値」: 検出した枠同士がどれくらい重なっていたら同一部品（重複）とみなすかの基準値です。値を下げると、重なりが小さくても同一部品と判定し、検出枠を1つにまとめやすくなります（デフォルト 0.7）。\n・「遅延サイクル数」: トリガー時のパターン情報をNサイクル後の検査に遅延適用します。パターン情報が次サイクル以降に確定するラインで使用します。"
         }
         HelpWindow(self.root, "操作ヘルプ", help_data)
@@ -1459,6 +1710,7 @@ class InspectionSystem:
         self.cycle_is_delayed_skip = False
         if self.cycle_active_pat_id == DELAYED_SKIP_PATTERN_ID:
             self.cycle_active_pat_id = None
+        self._prune_qr_errors()
         self.logger.info("仕様情報遅延キューをリセットしました")
 
     def on_settings_closed(self):
@@ -1469,6 +1721,8 @@ class InspectionSystem:
         self.v_mode.set(self.settings.data["inference"].get("mode", "inspection"))
         self.update_commit_display()
         self.update_mode_ui()
+        self.update_rec_count_ui()
+        self.update_input_mode_ui()
         self.refresh_mock_ui()
 
     def update_mode_ui(self):
@@ -1476,11 +1730,99 @@ class InspectionSystem:
         if m == "inspection":
             self.btn_insp.config(bg=COLOR_ACCENT, fg="black")
             self.btn_rec.config(bg=COLOR_BG_INPUT, fg=COLOR_TEXT_SUB)
-            self.update_status("検査モード 待機中", COLOR_BG_PANEL)
+            if self.model is None and not self._is_simulation_mode():
+                self.update_status(f"検査モード 待機中 ({JUDGE_ERR_NO_MODEL})", COLOR_NG)
+            else:
+                self.update_status("検査モード 待機中", COLOR_BG_PANEL)
         else:
             self.btn_insp.config(bg=COLOR_BG_INPUT, fg=COLOR_TEXT_SUB)
             self.btn_rec.config(bg=COLOR_WARNING, fg="black")
             self.update_status("撮影モード 実行中", COLOR_ACCENT)
+
+    # ------------------------------------------------------------------
+    # 撮影枚数の表示（撮影モード）
+    # ------------------------------------------------------------------
+    def update_rec_count_ui(self):
+        """撮影モードなら枚数を表示してフォルダを数え直し、検査モードなら隠す"""
+        self._place_rec_count()
+        if self.v_mode.get() == "inspection":
+            return
+        self.refresh_rec_counts()
+        # 起動直後でも、画面の処理が始まってから別スレッドで数える
+        self.root.after(0, lambda: threading.Thread(target=self._scan_rec_counts, daemon=True).start())
+
+    def _place_rec_count(self):
+        """
+        撮影枚数の表示場所を決める。撮影モードでは操作パネルのNG履歴の場所に表示し、
+        画面が小さく操作パネルに空きがないときは、カメラプレビューの下に表示する。
+        """
+        if self.v_mode.get() == "inspection":
+            place = "hidden"
+        else:
+            space = self._pnl_bottom.winfo_y() - (self.lbl_input_mode.winfo_y() + self.lbl_input_mode.winfo_height())
+            place = "panel" if space >= 160 else "preview"
+        if place == self._rec_place:
+            return
+        self._rec_place = place
+
+        self.rec_frm.pack_forget()
+        self.lbl_history_title.pack_forget()
+        self.history_frm.pack_forget()
+        if place == "panel":
+            self.rec_frm.pack(in_=self._pnl, side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=(10, 5))
+        else:
+            self.lbl_history_title.pack(side=tk.TOP, pady=(10, 2))
+            self.history_frm.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=(0, 5))
+        if place == "preview":
+            self.txt_rec_count.config(height=4)
+            self.rec_frm.pack(in_=self.v_frm.master, side=tk.BOTTOM, fill=tk.X, before=self.v_frm, pady=(5, 0))
+        else:
+            self.txt_rec_count.config(height=1)
+        self.rec_frm.lift()
+
+    def _scan_rec_counts(self):
+        """RECフォルダの画像を数える（別スレッドで実行）"""
+        try:
+            self.rec_counter.scan(self.get_results_dir() / "images" / "REC")
+        except Exception as e:
+            self.logger.error(f"撮影枚数の集計エラー: {e}")
+        self._request_rec_count_refresh()
+
+    def _on_rec_image_saved(self, path):
+        """撮影モードの画像の保存に成功したときに枚数を加算する（保存スレッドから呼ばれる）"""
+        self.rec_counter.add(path.parent.name, path.name)
+        self._request_rec_count_refresh()
+
+    def _request_rec_count_refresh(self):
+        try:
+            self.root.after(0, self.refresh_rec_counts)
+        except Exception:
+            pass  # 終了処理中
+
+    def refresh_rec_counts(self):
+        """撮影枚数の一覧を、少ない順に描き直す"""
+        if self.v_mode.get() == "inspection":
+            return
+        if not self.rec_counter.ready:
+            return
+        counts = self.rec_counter.counts()
+        rows, others = build_rows(counts, expected_targets(self.settings.data))
+        self.lbl_rec_title.config(text=f"撮影枚数 (少ない順)  計{sum(counts.values())}枚")
+
+        txt = self.txt_rec_count
+        top = txt.yview()[0]
+        txt.config(state=tk.NORMAL)
+        txt.delete("1.0", tk.END)
+        for n, label in rows:
+            txt.insert(tk.END, f"\t{n}枚", ("row", "count" if n else "zero"), f"\t{label}\n", "row")
+        if others:
+            txt.insert(tk.END, "現在の設定にないフォルダ\n", ("row", "sub"))
+            for n, label in others:
+                txt.insert(tk.END, f"\t{n}枚\t{label}\n", ("row", "sub"))
+        if not rows and not others:
+            txt.insert(tk.END, "撮影した画像はありません\n", ("row", "sub"))
+        txt.config(state=tk.DISABLED)
+        txt.yview_moveto(top)
 
     # ------------------------------------------------------------------
     # プレビューループ
@@ -1609,8 +1951,7 @@ class InspectionSystem:
 
         # 撮影モード(REC)はパターン・カメラ・トリガーごとのサブフォルダに分類保存
         if result_type == "REC":
-            subfolder_name = f"{pattern_name}_{camera_name}_{trig_name}"
-            subfolder_name = "".join([c for c in subfolder_name if c not in '<>:"/\\|?*'])
+            subfolder_name = rec_folder_name(pattern_name, camera_name, trig_name)
             save_dir = res_dir / "images" / result_type / subfolder_name
         else:
             save_dir = res_dir / "images" / result_type
@@ -1622,6 +1963,8 @@ class InspectionSystem:
         def _do_write(path, img, fname):
             if cv2.imwrite(str(path), img):
                 self.logger.info(f"保存成功: {fname}")
+                if result_type == "REC":
+                    self._on_rec_image_saved(path)
             else:
                 self.logger.error(f"保存失敗: {path}")
         threading.Thread(target=_do_write, args=(save_path, save_frame, filename), daemon=True).start()
@@ -1745,7 +2088,30 @@ class InspectionSystem:
                 time.sleep(interval)
         return captured_frames
 
-    def _inspect_frames(self, captured_frames, mode, is_skip, pat_id, trig_id, pat_name, trig_name, commit_str=None):
+    def _predict_yolo(self, frame, threshold, iou_threshold):
+        """
+        YOLO推論を行う。ファイル名に記録するため低い信頼度まで検出し、判定と描画には設定しきい値以上だけを使う。
+        戻り値: (しきい値以上に絞った推論結果, [(クラス名, 信頼度), ...] しきい値未満も含む)
+        """
+        with self.model_lock:
+            res = self.model.predict(frame, conf=min(threshold, FILENAME_MIN_CONFIDENCE),
+                                     iou=iou_threshold, half=self._use_half, verbose=False)[0]
+        scores = [(res.names[int(b.cls[0])], float(b.conf[0])) for b in res.boxes]
+        return res[[i for i, (_, conf) in enumerate(scores) if conf >= threshold]], scores
+
+    @staticmethod
+    def _filename_confidence(scores, conditions):
+        """
+        画像ファイル名に記録する信頼度を返す。
+        判定条件にあるクラスの最大値で、設定しきい値未満でも下限以上ならその値、下限未満なら 0.0。
+        検出クラスが空欄の条件があれば、全クラスを対象とする。
+        """
+        targets = {c.get("class", "").strip() for c in conditions}
+        best = max((conf for cls, conf in scores if "" in targets or cls in targets), default=0.0)
+        return best if best >= FILENAME_MIN_CONFIDENCE else 0.0
+
+    def _inspect_frames(self, captured_frames, mode, is_skip, pat_id, trig_id, pat_name, trig_name, commit_str=None,
+                        qr_error=None):
         """
         収集したフレームに対してAI推論と条件判定を行う（インクリメンタル判定）
         
@@ -1753,13 +2119,16 @@ class InspectionSystem:
         - 検査モード: 各カメラ個別にOKまたはSKIPとなるまでリトライ判定を行う。
                       すべてのカメラがOKまたはSKIPを満たした時点でリトライをスキップ（早期終了）する。
         - 撮影モード: 全フレーム保存
+        - qr_error 指定時（QR未登録・QRカメラ異常）: 検査モードではAI推論をせず全カメラNGとする
+        - 映像・モデル・推論の異常で判定できないカメラは、検査モードでは必ずNGとする
+          （条件欄に JUDGE_ERRORS の理由を入れる。映像がない場合、フレームは None）
         """
         d = self.settings.data
         final_best_frames = {}
         
         # [P-3] conditions をループ外でカメラ別にキャッシュ
         conditions_cache = {}  # {cid: [条件リスト]}
-        if not is_skip and pat_id:
+        if not is_skip and not qr_error and pat_id:
             stage = self.settings.data["patterns"][pat_id]["stages"].get(trig_id, {})
             
             # ドアライン対応時、Fr/Rrに応じた個別条件を優先取得
@@ -1783,11 +2152,8 @@ class InspectionSystem:
                 else:
                     conditions_cache[cid] = cond_data.get(str(cid), [])
 
-        # 今回接続され動作している全カメラIDのセット
-        all_cids = set()
-        if captured_frames:
-            for cid, cam_name, frame in captured_frames[0]:
-                all_cids.add(cid)
+        # 今回1枚でも撮影できた全カメラIDのセット（1枚目だけ失敗したカメラも判定対象に含める）
+        all_cids = {cid for shot_group in captured_frames for cid, _, _ in shot_group}
 
         satisfied_cameras = set()  # OKまたはSKIP判定が確定したカメラID
 
@@ -1817,18 +2183,24 @@ class InspectionSystem:
                                                 commit_str=commit_str)
                     # satisfied_cameras への追加は全バースト処理後（最終バーストのみ）に行う
                     # ここでは追加しない → ループが全burst_idxを回りきるようにする
-                    final_best_frames[(cid, cam_name)] = (frame, frame, "OK", 0.0, "-", "0")
+                    final_best_frames[(cid, cam_name)] = (frame, frame, "OK", 0.0, "-", "0", 0.0)
                 else:
                     # ---- 推論実行 ----
                     detections = {}
                     confidence = 0.0
+                    scores = []  # [(クラス名, 信頼度), ...] しきい値未満も含む
                     _yolo_res = None
                     use_sahi = False
                     sahi_boxes = []
                     frame_to_save = frame
+                    judge_error = None  # 判定できなかった理由
 
                     conditions = conditions_cache.get(cid, [])
-                    if is_skip or not conditions:
+                    if qr_error:
+                        res_type = "NG"
+                        cond_summary = qr_error["detail"]
+                        det_summary = "0"
+                    elif is_skip or not conditions:
                         res_type = "SKIP"
                         total_detected = 0
                         cond_summary = "-"
@@ -1850,7 +2222,7 @@ class InspectionSystem:
                                         slice_h = int(d["inference"].get("sahi_slice_height", 640))
                                         overlap = float(d["inference"].get("sahi_overlap_ratio", 0.2))
                                         with self.model_lock:
-                                            self.sahi_model.confidence_threshold = threshold
+                                            self.sahi_model.confidence_threshold = min(threshold, FILENAME_MIN_CONFIDENCE)
                                             sahi_res = get_sliced_prediction(
                                                 frame,
                                                 detection_model=self.sahi_model,
@@ -1864,39 +2236,21 @@ class InspectionSystem:
                                             )
                                         for obj in sahi_res.object_prediction_list:
                                             conf_val = float(obj.score.value)
+                                            cls_name = obj.category.name
+                                            scores.append((cls_name, conf_val))
                                             if conf_val < threshold:
                                                 continue
-                                            cls_name = obj.category.name
-                                            detections[cls_name] = detections.get(cls_name, 0) + 1
-                                            confidence = max(confidence, conf_val)
                                             bbox = obj.bbox
                                             sahi_boxes.append((int(bbox.minx), int(bbox.miny), int(bbox.maxx), int(bbox.maxy), cls_name, conf_val))
                                     else:
                                         # SAHI初期化失敗時は通常YOLOへフォールバック
-                                        with self.model_lock:
-                                            res = self.model.predict(frame, conf=threshold, iou=iou_threshold, half=self._use_half, verbose=False)[0]
-                                        _yolo_res = res
-                                        for box in res.boxes:
-                                            conf_val = float(box.conf[0])
-                                            if conf_val < threshold:
-                                                continue
-                                            cls_id = int(box.cls[0])
-                                            cls_name = res.names[cls_id]
-                                            detections[cls_name] = detections.get(cls_name, 0) + 1
-                                            confidence = max(confidence, conf_val)
+                                        _yolo_res, scores = self._predict_yolo(frame, threshold, iou_threshold)
                                 else:
-                                    # 実際のモデル推論 (ハーフ精度はCUDA有効時のみ適用)
-                                    with self.model_lock:
-                                        res = self.model.predict(frame, conf=threshold, iou=iou_threshold, half=self._use_half, verbose=False)[0]
-                                    _yolo_res = res
+                                    _yolo_res, scores = self._predict_yolo(frame, threshold, iou_threshold)
 
-                                    # クラスごとの個数を集計
-                                    for box in res.boxes:
-                                        conf_val = float(box.conf[0])
-                                        if conf_val < threshold:
-                                            continue
-                                        cls_id = int(box.cls[0])
-                                        cls_name = res.names[cls_id]
+                                # しきい値以上の検出だけを判定対象として、クラスごとの個数を集計
+                                for cls_name, conf_val in scores:
+                                    if conf_val >= threshold:
                                         detections[cls_name] = detections.get(cls_name, 0) + 1
                                         confidence = max(confidence, conf_val)
 
@@ -1904,29 +2258,41 @@ class InspectionSystem:
                                 import traceback
                                 self.logger.error(f"推論実行エラー: {e}")
                                 self.logger.error(traceback.format_exc())
+                                judge_error = JUDGE_ERR_INFERENCE
                                 detections = {}
                                 confidence = 0.0
+                                scores = []
+                                sahi_boxes = []
+                                _yolo_res = None
+                        elif not self._is_simulation_mode():
+                            self.logger.error("AIモデルが読み込まれていないため判定できません。NGとします。")
+                            judge_error = JUDGE_ERR_NO_MODEL
                         else:
-                            # モデル未設定時はシミュレーションモード
-                            import random
+                            # モックモードでモデル未設定のときだけ、模擬の検出結果を使う
                             detections = {"object": 1}
                             confidence = random.uniform(0.85, 0.99)
+                            scores = [("object", confidence)]
 
                         total_detected = sum(detections.values())
-                        res_type = self._evaluate_conditions(conditions, detections)
-                        cond_summary = ", ".join(
-                            f"{c.get('class', '*')}x{c.get('count', '?')}" for c in conditions
-                        ) if conditions else "-"
+                        if judge_error:
+                            # 「0個ならOK」の条件でもOKにならないよう、条件判定をせずNGとする
+                            res_type = "NG"
+                            cond_summary = judge_error
+                        else:
+                            res_type = self._evaluate_conditions(conditions, detections)
+                            cond_summary = ", ".join(
+                                f"{c.get('class', '*')}x{c.get('count', '?')}" for c in conditions
+                            ) if conditions else "-"
                         det_summary = ", ".join(f"{k}:{v}" for k, v in detections.items()) if detections else "0"
 
                     # 判定が OK または SKIP の場合は、このカメラの判定を確定（satisfied）とする
                     if res_type in ("OK", "SKIP"):
                         satisfied_cameras.add(cid)
 
-                    # 最良フレーム選択（OK優先、またはNGだった場合の最新上書き）
+                    # 最良フレーム選択（OK優先、またはNGだった場合の最新上書き。判定できなかった結果では上書きしない）
                     is_first_record = (cid, cam_name) not in final_best_frames
                     prev_was_ng = not is_first_record and final_best_frames[(cid, cam_name)][2] == "NG"
-                    if is_first_record or res_type == "OK" or prev_was_ng:
+                    if is_first_record or res_type == "OK" or (prev_was_ng and not judge_error):
                         if use_sahi and sahi_boxes:
                             frame_to_save = self._draw_sahi_boxes(
                                 frame, sahi_boxes,
@@ -1934,12 +2300,25 @@ class InspectionSystem:
                             )
                         elif _yolo_res is not None:
                             frame_to_save = _yolo_res.plot(conf=threshold)
-                        final_best_frames[(cid, cam_name)] = (frame_to_save, frame, res_type, confidence, cond_summary, det_summary)
+                        final_best_frames[(cid, cam_name)] = (
+                            frame_to_save, frame, res_type, confidence, cond_summary, det_summary,
+                            self._filename_confidence(scores, conditions))
 
             # 検査モードにおいて、すべてのカメラの判定が OK または SKIP になったらリトライスキップ（早期終了）
             if mode == "inspection" and all_cids and all_cids.issubset(satisfied_cameras):
                 self.logger.info(f"バースト撮影 {burst_idx + 1}回目で全カメラOK/SKIP判定確定。以降のリトライをスキップ")
                 break
+
+        # 判定が必要なのに有効な映像が1枚もないカメラはNGとする
+        # （全カメラの撮影失敗は process_inspection でNG出力済みのため対象外）
+        if mode == "inspection" and not is_skip and captured_frames:
+            for cam in d["cameras"]:
+                cid = cam["id"]
+                cam_name = (cam.get("name", "") or "").strip() or str(cid)
+                if (cid, cam_name) in final_best_frames or not (qr_error or conditions_cache.get(cid)):
+                    continue
+                self.logger.error(f"映像取得失敗: カメラ '{cam_name}' の有効な映像がないためNGとします。")
+                final_best_frames[(cid, cam_name)] = (None, None, "NG", 0.0, JUDGE_ERR_NO_FRAME, "0", 0.0)
 
         # 撮影モードの場合、全バースト保存が完了した段階で satisfied_cameras を設定する
         if mode == "recording":
@@ -2008,7 +2387,7 @@ class InspectionSystem:
             if is_half_step and delay_cycles > 0:
                 # --- ドアライン時の0.5単位遅延キュー同期 ---
                 # 各 0.5 サイクル (Fr または Rr) ごとにパターンピンを取得しキューイング・デキュー
-                raw_pat_id = self.get_current_pattern()
+                raw_pat_id = self.resolve_current_pattern()
                 self.delay_pattern_queue.append(raw_pat_id)
 
                 if self.elapsed_cycles < delay_cycles:
@@ -2044,7 +2423,7 @@ class InspectionSystem:
                     f"[ドアライン] Rrサイクル: Frパターンを引き継ぎ適用 (ID: {self.cycle_active_pat_id})"
                 )
             else:
-                raw_pat_id = self.get_current_pattern()
+                raw_pat_id = self.resolve_current_pattern()
 
                 # --- 通常モードの遅延キュー制御 ---
                 if delay_cycles > 0:
@@ -2085,7 +2464,13 @@ class InspectionSystem:
 
         # 固定されたパターンを使用
         pat_id = self.cycle_active_pat_id
-        if (
+        qr_error = self._get_qr_error(pat_id)
+        if qr_error:
+            # パターン不明のため、このサイクルは全トリガーでNGとする
+            pat_name = qr_error["label"]
+            is_skip = False
+            required_trig_ids = set(trig_list)
+        elif (
             not pat_id
             or pat_id == DELAYED_SKIP_PATTERN_ID
             or getattr(self, 'cycle_is_delayed_skip', False)
@@ -2112,12 +2497,14 @@ class InspectionSystem:
             if not required_trig_ids:
                 # 全てのトリガーが条件なしの場合、少なくとも自分自身で完了する
                 required_trig_ids = {trig_id}
+        self._cycle_required_trigs = required_trig_ids  # 検査中にエラーが起きたときのサイクル完了判定に使う
 
         # 1つ目のトリガーの場合のみ開始ログ（名前解決後）
         if len(self.cycle_fired_trigs) == 0:
             self.logger.info(f"--- サイクル開始 (パターン: {pat_name}) ---")
 
         self.v_pat_name.set(pat_name)
+        is_first_trigger = len(self.cycle_fired_trigs) == 0
         self.cycle_fired_trigs.add(trig_id)
         self.cycle_trig_idx += 1 # 次のトリガーへ
         if self.cycle_trig_idx >= len(trig_list):
@@ -2133,9 +2520,12 @@ class InspectionSystem:
         current_commit_num = self.commit_number
         current_commit_str = self.get_commit_str(commit_val=current_commit_num)
 
+        if qr_error and mode == "inspection" and is_first_trigger:
+            self._save_unregistered_qr_image(qr_error, trig_name, current_commit_str)
+
         # --- 先行バースト撮影 ---
         # スキップパターン時はリトライなし（判定なしで保存のみなので1フレームのみ）
-        retries = 1 if is_skip else inference_cfg.get("max_retries", 5)
+        retries = 1 if (is_skip or qr_error) else inference_cfg.get("max_retries", 5)
         interval = inference_cfg.get("burst_interval", 0.5)
         captured_frames = self._capture_burst_images(retries, interval)
 
@@ -2163,7 +2553,7 @@ class InspectionSystem:
         # --- 判定処理 ---
         results, final_best_frames = self._inspect_frames(
             captured_frames, mode, is_skip, pat_id, trig_id, pat_name, trig_name,
-            commit_str=current_commit_str
+            commit_str=current_commit_str, qr_error=qr_error
         )
 
         # --- 保存 & 記録 ---
@@ -2180,12 +2570,16 @@ class InspectionSystem:
             self.update_status("撮影モード 待機中", COLOR_ACCENT)
         elif mode == "inspection":
             display_frames = {}
-            for (cid, cam_name), (frame, raw_frame, res_type, conf, cls_name, det_cnt) in final_best_frames.items():
+            for (cid, cam_name), (frame, raw_frame, res_type, conf, cls_name, det_cnt, file_conf) in final_best_frames.items():
                 self.logger.info(f"判定結果: カメラ={cam_name}, 条件={cls_name}, 検出数={det_cnt}, 結果={res_type}, 信頼度={conf:.2f}")
+                if frame is None:
+                    # 映像がないカメラは画像を保存できないため、CSVにだけ記録する
+                    self.append_to_csv(pat_name, cam_name, cls_name, det_cnt, res_type, conf, commit_str=current_commit_str)
+                    continue
                 res_setting = d["storage"].get(f"res_{res_type.lower()}", "640x480")
                 if res_setting != "保存しない":
                     self.save_result_images(res_type, frame, cam_name, pat_name, 
-                                            confidence=conf, trig_name=trig_name,
+                                            confidence=file_conf, trig_name=trig_name,
                                             commit_str=current_commit_str)
                     if res_type == "NG":
                         save_ng_raw = bool(d.get("storage", {}).get("save_ng_raw", True))
@@ -2201,18 +2595,18 @@ class InspectionSystem:
                             if len(cam_burst_frames) > 1:
                                 for b_idx, raw_f in enumerate(cam_burst_frames):
                                     self.save_result_images(RESULTS_SUBDIR_NG_RAW, raw_f, cam_name, pat_name,
-                                                            confidence=conf, trig_name=trig_name,
+                                                            confidence=file_conf, trig_name=trig_name,
                                                             burst_index=b_idx + 1,
                                                             commit_str=current_commit_str)
                             elif cam_burst_frames:
                                 self.save_result_images(RESULTS_SUBDIR_NG_RAW, cam_burst_frames[0], cam_name, pat_name,
-                                                        confidence=conf, trig_name=trig_name,
+                                                        confidence=file_conf, trig_name=trig_name,
                                                         burst_index=None,
                                                         commit_str=current_commit_str)
                             else:
                                 # フォールバック: raw_frame を保存
                                 self.save_result_images(RESULTS_SUBDIR_NG_RAW, raw_frame, cam_name, pat_name,
-                                                        confidence=conf, trig_name=trig_name,
+                                                        confidence=file_conf, trig_name=trig_name,
                                                         burst_index=None,
                                                         commit_str=current_commit_str)
                 self.append_to_csv(pat_name, cam_name, cls_name, det_cnt, res_type, conf, commit_str=current_commit_str)
@@ -2242,7 +2636,12 @@ class InspectionSystem:
 
             if has_ng:
                 # 1つでもNGがあれば総合判定NG
-                self.update_status(f"NG検出 ({pat_name})", COLOR_NG)
+                judge_errors = [f"{val[4]}: {cam_name}" for (_, cam_name), val in final_best_frames.items()
+                                if val[4] in JUDGE_ERRORS]
+                if judge_errors and not qr_error:
+                    self.update_status(f"NG ({', '.join(judge_errors)})", COLOR_NG)
+                else:
+                    self.update_status(f"NG検出 ({qr_error['detail'] if qr_error else pat_name})", COLOR_NG)
                 # 1回の検査トリガーで1回のみNG履歴に追加（複数カメラNG時の重複・クリック競合防止）
                 self.add_history(trig_id, commit_num=current_commit_num, commit_str=current_commit_str)
                 # OK/SKIP出力は確実にOFFにする
@@ -2273,14 +2672,7 @@ class InspectionSystem:
                             except Exception: pass
                     self._activate_ok_or_skip_output("ok", self.out_ok, ok_time)
 
-                    ok_bp = inference_cfg.get("ok_buzzer_path", "")
-                    if ok_bp and PYGAME_AVAILABLE and os.path.exists(ok_bp):
-                        try:
-                            _ensure_mixer()
-                            pygame.mixer.music.load(ok_bp)
-                            pygame.mixer.music.play(0)
-                        except Exception:
-                            pass
+                    self._play_ok_buzzer(inference_cfg)
 
                 elif is_skip or has_skip_only:
                     self.update_status(f"SKIP ({pat_name})", COLOR_BG_PANEL)
@@ -2306,20 +2698,7 @@ class InspectionSystem:
             is_cycle_complete = True
 
         if is_cycle_complete:
-            self.logger.info(f"--- サイクル完了 ({self.get_commit_str()}) ---")
-
-            # elapsed_cycles を 1 ステップ（0.5 or 1.0）加算
-            st_sys = self.settings.data.get("system", {})
-            is_half_step = bool(st_sys.get("commit_half_step", False))
-            cycle_step = 0.5 if is_half_step else 1.0
-            self.elapsed_cycles += cycle_step
-
-            self.adjust_commit(1)    # ここで初めて次の番号へ
-            self.cycle_active_pat_id = None
-            self.cycle_is_delayed_skip = False
-            self.cycle_fired_trigs.clear()
-            self.cycle_trig_idx = 0  # 念のためリセット
-            self.clear_trigger_queue()  # サイクル完了時に余分なトリガーを破棄
+            self._complete_cycle()
         else:
             next_trig_id = trig_list[self.cycle_trig_idx]
             next_trig_name = self._get_trig_name(next_trig_id)
@@ -2332,6 +2711,90 @@ class InspectionSystem:
                 self.out_busy.off()
             except Exception:
                 pass
+        self.inspecting = False
+
+    def _complete_cycle(self):
+        """サイクルを完了し、次のコミット番号へ進める"""
+        self.logger.info(f"--- サイクル完了 ({self.get_commit_str()}) ---")
+
+        # elapsed_cycles を 1 ステップ（0.5 or 1.0）加算
+        st_sys = self.settings.data.get("system", {})
+        is_half_step = bool(st_sys.get("commit_half_step", False))
+        self.elapsed_cycles += 0.5 if is_half_step else 1.0
+
+        self.adjust_commit(1)    # ここで初めて次の番号へ
+        self._reset_cycle_state()
+        self.clear_trigger_queue()  # サイクル完了時に余分なトリガーを破棄
+        self._prune_qr_errors()
+
+    def _reset_cycle_state(self):
+        self.cycle_active_pat_id = None
+        self.cycle_is_delayed_skip = False
+        self.cycle_fired_trigs.clear()
+        self.cycle_trig_idx = 0
+        self._cycle_required_trigs = None
+
+    def _recover_from_inspection_error(self, trig_id, commit_num, history_len):
+        """
+        検査中に想定外のエラーが起きたときの処理。NGを出力し、次のトリガーから検査を続けられる状態に戻す。
+        一部の処理が失敗しても、残りの処理は必ず実行する。
+        commit_num / history_len: このトリガーを処理する前のコミット番号とNG履歴の件数
+        """
+        self.logger.exception("検査処理で想定外のエラーが発生しました")
+        d = self.settings.data
+        inference_cfg = d.get("inference", {})
+
+        def _turn_off_ok_skip():
+            with self._get_output_lock():
+                self._cancel_timer_locked("_ok_off_timer")
+                self._cancel_timer_locked("_skip_off_timer")
+                for dev in (self.out_ok, self.out_skip):
+                    if dev:
+                        dev.off()
+
+        commit_str = self.get_commit_str(commit_val=commit_num)
+
+        def _record_history():
+            # 判定がNGで終わった後のエラーでは、履歴を二重に追加しない
+            if len(self.ng_history) == history_len:
+                self.add_history(trig_id, commit_num=commit_num, commit_str=commit_str)
+
+        def _record_csv():
+            pat = d.get("patterns", {}).get(self.cycle_active_pat_id) or {}
+            pat_name = pat.get("name", "").strip() or "N/A"
+            self.append_to_csv(pat_name, "N/A", JUDGE_ERR_UNEXPECTED, "0", "NG", 0.0, commit_str=commit_str)
+
+        def _advance_trigger():
+            if self.commit_number != commit_num:
+                # コミット番号を進めた後のエラー。二重に進めず、状態だけを初期化する
+                self._reset_cycle_state()
+                return
+            trig_list = [t["id"] for t in d["gpio"]["triggers"]]
+            if trig_id not in self.cycle_fired_trigs:
+                if not trig_list or trig_list[self.cycle_trig_idx] != trig_id:
+                    return  # 順序外のトリガーは数えない
+                self.cycle_fired_trigs.add(trig_id)
+                self.cycle_trig_idx = (self.cycle_trig_idx + 1) % len(trig_list)
+            required = getattr(self, "_cycle_required_trigs", None) or set(trig_list)
+            if self.cycle_trig_idx == 0 or required.issubset(self.cycle_fired_trigs):
+                self._complete_cycle()
+
+        if inference_cfg.get("mode", "inspection") == "recording":
+            steps = [lambda: self.update_status("撮影処理エラー", COLOR_NG)]
+        else:
+            steps = [_turn_off_ok_skip,
+                     lambda: self._activate_ng_output(inference_cfg),
+                     lambda: self.update_status(f"NG ({JUDGE_ERR_UNEXPECTED})", COLOR_NG),
+                     _record_history, _record_csv]
+        steps.append(_advance_trigger)
+        if self.out_busy:
+            steps.append(self.out_busy.off)
+
+        for step in steps:
+            try:
+                step()
+            except Exception:
+                self.logger.exception("検査エラーの後処理に失敗しました")
         self.inspecting = False
 
     def update_status(self, text, color):
@@ -2370,7 +2833,11 @@ class InspectionSystem:
         while self.running:
             try:
                 trig_id = self.trigger_queue.get(timeout=1.0)
+            except queue.Empty:
+                continue
 
+            commit_num, history_len = self.commit_number, len(self.ng_history)
+            try:
                 # 設定画面が開いている間はトリガーを無視して検査をスキップする
                 if self.settings_open:
                     trig_name = self._get_trig_name(trig_id)
@@ -2420,5 +2887,6 @@ class InspectionSystem:
                                 break
                     # サイクル継続中: キューを破棄せず次のトリガーを処理する
                 # ----------------------------------
-            except queue.Empty:
-                pass
+            except Exception:
+                # ここで捕捉しないと検査スレッドが終了し、以降のトリガーに一切反応しなくなる
+                self._recover_from_inspection_error(trig_id, commit_num, history_len)
