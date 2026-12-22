@@ -1,6 +1,6 @@
 # AI 自動検査システム (AI Camera Auto Inspection System)
 
-**バージョン**: 3.8.2
+**バージョン**: 3.8.0
 
 ---
 
