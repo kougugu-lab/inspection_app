@@ -24,6 +24,7 @@ from .constants import (
     COLOR_TEXT_MAIN, COLOR_TEXT_SUB, COLOR_ACCENT, COLOR_OK, COLOR_NG, COLOR_WARNING,
     FONT_BOLD, FONT_LARGE, FONT_HUGE, FONT_NORMAL, FONT_FAMILY, VERSION,
     DELAYED_SKIP_PATTERN_ID, FILENAME_MIN_CONFIDENCE, INPUT_MODE_QR, INPUT_MODE_SIGNAL, QR_ERROR_PATTERN_PREFIX,
+    COMMIT_MODE_OCR,
     JUDGE_ERR_INFERENCE, JUDGE_ERR_UNEXPECTED, JUDGE_ERR_NO_FRAME, JUDGE_ERR_NO_MODEL, JUDGE_ERRORS,
 )
 from .hardware import (
@@ -31,9 +32,10 @@ from .hardware import (
     QRCamera, resolve_camera_index,
 )
 from .qr_reader import QRReader, find_pattern_by_name
+from . import commit_ocr
 from .rec_counter import RecCounter, build_rows, expected_targets, rec_folder_name
 from .settings import SettingsManager
-from .widgets import create_card, Tooltip, HelpWindow, TenKeyDialog, get_commit_display_style
+from .widgets import create_card, Tooltip, HelpWindow, TenKeyDialog, get_commit_display_style, ask_door_start_side
 from .dialogs import SettingsDialog
 
 try:
@@ -68,6 +70,21 @@ except ImportError:
 
 
 class InspectionSystem:
+    # コミット番号の自動読取の状態（__init__ を通らないテスト用のアプリでも使えるよう既定値を置く）
+    commit_known = True
+    _last_commit_read = None
+    _qr_disp = ("待機中", COLOR_TEXT_SUB)
+    _commit_disp = None
+    _commit_ocr_warned = False
+
+    @property
+    def delay_commit_queue(self):
+        """遅延キュー（delay_pattern_queue）と同じ順番で、生産情報から読んだコミット番号を持つ"""
+        q = self.__dict__.get("_delay_commit_queue")
+        if q is None:
+            q = self.__dict__["_delay_commit_queue"] = []
+        return q
+
     def __init__(self):
         self.settings = SettingsManager()
         self.setup_dirs()
@@ -76,6 +93,7 @@ class InspectionSystem:
         self.commit_number = 1
         self.ng_history = []
         self.delay_pattern_queue = []
+        self.commit_known = True          # コミット番号が確定しているか（自動読取で起動直後は False）
         self.elapsed_cycles = 0.0
         self.cycle_is_delayed_skip = False
         self.running = True
@@ -657,6 +675,31 @@ class InspectionSystem:
         if cam is not None:
             cam.close()
 
+    def is_commit_ocr_mode(self):
+        """QR方式で、コミット番号を文字認識で読み取る設定か（OCRが使えない環境ではトリガーで歩進する）"""
+        if not self.is_qr_mode():
+            return False
+        cfg = self.settings.data.get("pattern_input", {}).get("commit", {})
+        if cfg.get("mode") != COMMIT_MODE_OCR:
+            return False
+        ok, reason = commit_ocr.check_available(cfg.get("lang", "eng"), cfg.get("tessdata_dir", ""))
+        if not ok and not self._commit_ocr_warned:
+            self._commit_ocr_warned = True
+            self.logger.warning(f"コミット番号の文字認識を使えないため、トリガーで歩進する方式で動作します: {reason}")
+            try:
+                self.root.after(0, lambda: messagebox.showwarning(
+                    "コミット番号の自動読取",
+                    f"コミット番号の文字認識を使えないため、従来どおりトリガーで歩進する方式（1サイクルで＋1）で動作します。\n\n{reason}\n\n"
+                    + commit_ocr.INSTALL_HINT, parent=self.root))
+            except Exception:
+                pass
+        return ok
+
+    def take_commit_read(self):
+        """直近のパターン判別で読んだコミット番号を取り出す（遅延キューに積む用）"""
+        value, self._last_commit_read = self._last_commit_read, None
+        return value
+
     def resolve_current_pattern(self):
         """
         設定中の仕様入力方式で現在のパターンを判別する。
@@ -665,6 +708,7 @@ class InspectionSystem:
         判別中に想定外のエラーが起きた場合もQRエラーと同じ扱いにする。
         遅延キューに必ず1件積むことで、以降のワークとパターンの対応がずれないようにする。
         """
+        self._last_commit_read = None
         try:
             return self._resolve_pattern_by_input()
         except Exception:
@@ -676,6 +720,9 @@ class InspectionSystem:
             return self.get_current_pattern()
 
         text, frame, camera_ok = self._read_qr_text()
+        if text and self.is_commit_ocr_mode():
+            # QRと同じ生産情報のコミット番号を読む（QRの制限時間内で取り直す）
+            self._last_commit_read = self._read_commit_label(frame, getattr(self, "_qr_deadline", None))
         if not camera_ok:
             self.logger.error("QR読取カメラから映像を取得できません")
             self._show_qr_result("カメラ異常", COLOR_NG)
@@ -708,6 +755,7 @@ class InspectionSystem:
 
         roi = cfg.get("roi")
         deadline = time.monotonic() + float(cfg.get("read_timeout_sec", 1.0))
+        self._qr_deadline = deadline
         got_frame = False
         try:
             while True:
@@ -724,6 +772,64 @@ class InspectionSystem:
         except Exception as e:
             self.logger.error(f"QR読取エラー: {e}")
             return None, None, False
+
+    def _read_commit_label(self, frame, deadline):
+        """
+        QRを読めた画像からコミット番号をOCRする。読めなければ、QRの制限時間内で画像を取り直す。
+        少なくとも最初の画像では必ず試す。戻り値: 番号(int) or None
+        """
+        cfg = self.settings.data["pattern_input"].get("commit", {})
+        roi, lang, tdir = cfg.get("roi"), cfg.get("lang", "eng"), cfg.get("tessdata_dir", "")
+        tries = 0
+        while frame is not None:
+            tries += 1
+            value, conf, raw, err = commit_ocr.read_commit(frame, roi, lang, tdir)
+            if value is not None:
+                self.logger.info(f"コミット番号読取: {value:04d}（信頼度 {conf:.1f}% / 生文字 '{raw}' / {tries}回目）")
+                return value
+            if err:
+                self.logger.error(f"コミット番号読取エラー: {err}")
+                return None
+            if deadline is None or time.monotonic() >= deadline or self.qr_camera is None:
+                break
+            try:
+                frame = self.qr_camera.read(discard_stale=True)
+            except Exception as e:
+                self.logger.error(f"コミット番号読取のカメラエラー: {e}")
+                break
+        self.logger.warning(f"コミット番号を読み取れませんでした（{tries}回）")
+        return None
+
+    def apply_commit_read(self, value, label="Fr"):
+        """
+        サイクルの最初に、生産情報から読んだ番号でコミット番号を決める（文字認識で読み取るときだけ）。
+        読めた → その番号。前の番号+1と違えば警告する。読めない → 歩進した番号のまま（推定）。
+        ドアラインでは Fr のサイクルでだけ呼ぶ（Rr は Fr と同じ番号）。
+        """
+        if not self.is_commit_ocr_mode():
+            return
+        expected = int(self.commit_number)
+        frac = self.commit_number - int(self.commit_number)
+        if value is None:
+            if self.commit_known:
+                self.logger.warning(f"コミット読取失敗（推定 {expected:04d} で続行）")
+                self._set_commit_disp(f"推定 {expected:04d}（読取失敗）", COLOR_WARNING)
+            else:
+                self.logger.warning("コミット読取失敗（番号が未確定のため 0000 で記録）")
+                self._set_commit_disp("読取失敗（番号未確定）", COLOR_WARNING)
+            return
+        if self.commit_known and value != expected:
+            self.logger.warning(f"コミット番号が飛びました（予想 {expected:04d} → 読取 {value:04d}）")
+            self._set_commit_disp(f"飛び {expected:04d}→{value:04d}", COLOR_WARNING)
+        else:
+            self._set_commit_disp(f"読取 {value:04d}", COLOR_OK)
+        self.commit_number = float(value) + frac
+        self.commit_known = True
+        self.root.after(0, lambda: self.v_commit.set(self.get_commit_str(for_ui=True)))
+
+    def _set_commit_disp(self, text, color):
+        self._commit_disp = (text, color)
+        self._refresh_input_mode_label()
 
     def _register_qr_error(self, label, detail, frame):
         """
@@ -776,11 +882,28 @@ class InspectionSystem:
 
     def _show_qr_result(self, text, color):
         """操作パネルに直近のQR読取結果を表示する（検査スレッドから呼ばれる）"""
-        self.root.after(0, lambda: self.lbl_input_mode.config(text=f"QR: {text}", fg=color))
+        self._qr_disp = (text, color)
+        self._refresh_input_mode_label()
+
+    def _refresh_input_mode_label(self):
+        """QRの読取結果と、自動読取のときはコミット番号の読取結果を1行で表示する"""
+        text, color = self._qr_disp
+        text = f"QR: {text}"
+        if self._commit_disp is not None:
+            ctext, ccolor = self._commit_disp
+            text += f" / コミット: {ctext}"
+            if color == COLOR_OK and ccolor != COLOR_OK:
+                color = ccolor
+        self.root.after(0, lambda: self.lbl_input_mode.config(text=text, fg=color))
 
     def update_input_mode_ui(self):
         """操作パネルの仕様入力方式の表示を初期状態にする"""
-        text = "QR: 待機中" if self.is_qr_mode() else "仕様入力: 信号"
+        if self.is_qr_mode():
+            text = "QR: 待機中"
+            if self.is_commit_ocr_mode():
+                text += " / コミット: 文字認識で読取"
+        else:
+            text = "仕様入力: 信号"
         self.lbl_input_mode.config(text=text, fg=COLOR_TEXT_SUB)
 
     # ------------------------------------------------------------------
@@ -1204,14 +1327,18 @@ class InspectionSystem:
         num = self.commit_number if commit_val is None else float(commit_val)
         st_sys = self.settings.data.get("system", {})
         is_half_step = bool(st_sys.get("commit_half_step", False))
+        # 自動読取で番号がまだ確定していない間は、画面は「----」、ファイル名は 0000 とする
+        known = getattr(self, "commit_known", True)
         if is_half_step:
             is_fr = (num % 1.0 < 0.25)
             tag = "Fr" if is_fr else "Rr"
             c_int = int(num)
             if for_ui:
-                return f"{c_int:04d} {tag}"
-            return f"{c_int:04d}{tag}"
+                return f"{c_int:04d} {tag}" if known else f"---- {tag}"
+            return f"{c_int:04d}{tag}" if known else f"0000{tag}"
         else:
+            if not known:
+                return "----" if for_ui else "0000"
             return f"{int(num):04d}"
 
     def adjust_commit(self, delta):
@@ -1220,9 +1347,11 @@ class InspectionSystem:
         step = 0.5 if is_half_step else 1.0
 
         self.commit_number += delta * step
+        # 自動読取で番号が未確定（0 から数えている）間は、1 未満でも折り返さない
+        lowest = 1.0 if self.commit_known else 0.0
         if self.commit_number > 9999.0:
             self.commit_number = 1.0
-        elif self.commit_number < 1.0:
+        elif self.commit_number < lowest:
             self.commit_number = 9999.0
         # UI更新はメインスレッド経由で実行（Tkinterスレッドセーフ対応）
         self.root.after(0, lambda: self.v_commit.set(self.get_commit_str(for_ui=True)))
@@ -1239,17 +1368,34 @@ class InspectionSystem:
         d = TenKeyDialog(self.root, "コミット番号設定", self.commit_number, is_half_step)
         if d.result is not None:
             self.commit_number = float(d.result)
+            self.commit_known = True
             self.v_commit.set(self.get_commit_str(for_ui=True))
 
     def manual_commit_set_initial(self):
         try:
             is_half_step = bool(self.settings.data.get("system", {}).get("commit_half_step", False))
+            if self.is_commit_ocr_mode():
+                # 番号は生産情報から読むため入力しない。ドアラインだけ最初のワークの Fr/Rr を選ぶ
+                start_rr = False
+                if is_half_step:
+                    start_rr = (ask_door_start_side(self.root) == "Rr")
+                self.set_commit_unknown(start_rr)
+                self.logger.info(f"コミット番号: 文字認識で読み取り（最初のワーク: {'Rr' if start_rr else 'Fr'}）"
+                                 if is_half_step else "コミット番号: 文字認識で読み取り")
+                return
             d = TenKeyDialog(self.root, "開始コミット番号", self.commit_number, is_half_step)
             if d.result is not None:
                 self.commit_number = float(d.result)
                 self.v_commit.set(self.get_commit_str(for_ui=True))
         except Exception as e:
             self.logger.error(f"初期コミット番号設定エラー: {e}")
+
+    def set_commit_unknown(self, start_rr=False):
+        """自動読取の起動時: 番号を未確定にする（最初に読めた番号から始める）"""
+        self.commit_number = 0.5 if start_rr else 0.0
+        self.commit_known = False
+        self._commit_disp = ("未読取", COLOR_TEXT_SUB)
+        self.v_commit.set(self.get_commit_str(for_ui=True))
 
     def _get_output_lock(self):
         """出力タイマー排他ロックを取得（未初期化時は遅延生成）"""
@@ -1682,7 +1828,7 @@ class InspectionSystem:
             "概要": "AIを用いた部品の欠落・個数検査システムです。\n\n【基本的な流れ】\n1. 設定画面でカメラや判定条件を整える。\n2. コミット番号を設定する。\n3. トリガー待ち状態になります。設定された順序（上から順）でトリガーが入ると、撮影・判定が行われます。",
             "検査モード": "自動判定を行う通常モードです。\n・トリガーが順番通りに入ると判定が開始されます。\n・設定された条件（個数など）を満たせばOK信号を出力します。\n・判定結果（OK/NG/SKIP）フォルダに画像を自動保存します。\n・カメラの映像が取れない、AIモデルを読み込めないなど、正しく判定できないときは必ずNGになります。画面に表示された原因を確認してください。",
             "撮影モード": "判定を行わず、画像を収集するモードです。\n・リトライ回数分の画像を全て保存し、学習用データの収集に使用します。\n・仕様・カメラ・トリガーごとに集まった枚数を、少ない順で表示します（場所は操作パネルのNG履歴の位置。画面が小さいときはカメラプレビューの下）。\n・枚数はフォルダ内の画像の数です。画像を移動・削除したときは「撮影モード」ボタンを押すと数え直します。",
-            "コミット番号": "ファイル名に含まれる管理番号です。\n・1サイクル（全トリガー完了）ごとに自動で+1されます。\n・「番号入力」から手動設定も可能です。\n・ドアライン対応: 設定局→システムタブで「0.5刻み」を有効にすると、コミット番号が0.5刻みで進みます（テンキーの「.5」ボタンで小数入力可能）。",
+            "コミット番号": "ファイル名に含まれる管理番号です。\n・1サイクル（全トリガー完了）ごとに自動で+1されます。\n・「番号入力」から手動設定も可能です。\n・ドアライン対応: 設定局→システムタブで「0.5刻み」を有効にすると、コミット番号が0.5刻みで進みます（テンキーの「.5」ボタンで小数入力可能）。\n・QR方式では、カメラタブの「コミット番号」を「文字認識で読み取り」にすると、QRと同じ生産情報の4桁の番号を文字認識（OCR）で読み取ります。起動時の番号入力は不要です（ドアラインは最初のワークの Fr/Rr を選択）。読めないときは前の番号+1で続け、番号が飛んだときは操作パネルとログで知らせます。",
             "NG履歴とお知らせ": "最近のNG判定が簡易表示されます。\n・ダブルクリックで画像を確認できます。\n・ステータスバーには現在の「撮影中」「検査中」などの状態が表示されます。\n・NG信号とNGブザーは、設定した時間が経過するか「ブザー停止」を押すまで続きます。次の検査がOKになっても止まりません。",
             "AI判定設定": "設定局→システムタブで変更できます。\n・「判定しきい値」: AIの自信度がこの値以上なら「検出した」とみなします。\n・「重複判定しきい値」: 検出した枠同士がどれくらい重なっていたら同一部品（重複）とみなすかの基準値です。値を下げると、重なりが小さくても同一部品と判定し、検出枠を1つにまとめやすくなります（デフォルト 0.7）。\n・「遅延サイクル数」: トリガー時のパターン情報をNサイクル後の検査に遅延適用します。パターン情報が次サイクル以降に確定するラインで使用します。"
         }
@@ -1706,6 +1852,7 @@ class InspectionSystem:
     def reset_delay_pattern_queue(self):
         """仕様情報遅延キューと経過サイクル数をリセットする"""
         self.delay_pattern_queue.clear()
+        self.delay_commit_queue.clear()
         self.elapsed_cycles = 0.0
         self.cycle_is_delayed_skip = False
         if self.cycle_active_pat_id == DELAYED_SKIP_PATTERN_ID:
@@ -1716,6 +1863,12 @@ class InspectionSystem:
     def on_settings_closed(self):
         self.settings_open = False
         self.logger.info("設定画面が閉じられました。検査処理を再開します。")
+        # コミット番号の決め方が変わった場合に備え、OCRの利用可否を調べ直す
+        commit_ocr.clear_availability_cache()
+        self._commit_ocr_warned = False
+        self._commit_disp = None
+        if not self.is_commit_ocr_mode():
+            self.commit_known = True   # トリガーで歩進する方式では常に番号が決まっている
         self.setup_hardware()
         self.load_model()
         self.v_mode.set(self.settings.data["inference"].get("mode", "inspection"))
@@ -2389,6 +2542,7 @@ class InspectionSystem:
                 # 各 0.5 サイクル (Fr または Rr) ごとにパターンピンを取得しキューイング・デキュー
                 raw_pat_id = self.resolve_current_pattern()
                 self.delay_pattern_queue.append(raw_pat_id)
+                self.delay_commit_queue.append(self.take_commit_read())
 
                 if self.elapsed_cycles < delay_cycles:
                     self.cycle_active_pat_id = DELAYED_SKIP_PATTERN_ID
@@ -2399,8 +2553,12 @@ class InspectionSystem:
                     )
                 else:
                     applied_pat_id = self.delay_pattern_queue.pop(0) if self.delay_pattern_queue else None
+                    applied_commit = self.delay_commit_queue.pop(0) if self.delay_commit_queue else None
                     self.cycle_active_pat_id = applied_pat_id
                     self.cycle_is_delayed_skip = False
+                    if is_fr:
+                        # Rr の読取結果は使わず、Fr で決めた番号を引き継ぐ
+                        self.apply_commit_read(applied_commit)
 
                     applied_pat_name = "SKIP"
                     if applied_pat_id and applied_pat_id in d.get("patterns", {}):
@@ -2424,10 +2582,12 @@ class InspectionSystem:
                 )
             else:
                 raw_pat_id = self.resolve_current_pattern()
+                raw_commit = self.take_commit_read()
 
                 # --- 通常モードの遅延キュー制御 ---
                 if delay_cycles > 0:
                     self.delay_pattern_queue.append(raw_pat_id)
+                    self.delay_commit_queue.append(raw_commit)
 
                     if self.elapsed_cycles < delay_cycles:
                         self.cycle_active_pat_id = DELAYED_SKIP_PATTERN_ID
@@ -2438,8 +2598,10 @@ class InspectionSystem:
                         )
                     else:
                         applied_pat_id = self.delay_pattern_queue.pop(0) if self.delay_pattern_queue else None
+                        applied_commit = self.delay_commit_queue.pop(0) if self.delay_commit_queue else None
                         self.cycle_active_pat_id = applied_pat_id
                         self.cycle_is_delayed_skip = False
+                        self.apply_commit_read(applied_commit)
 
                         applied_pat_name = "SKIP"
                         if applied_pat_id and applied_pat_id in d.get("patterns", {}):
@@ -2454,6 +2616,7 @@ class InspectionSystem:
                 else:
                     self.cycle_active_pat_id = raw_pat_id
                     self.cycle_is_delayed_skip = False
+                    self.apply_commit_read(raw_commit)
 
                 if is_half_step:
                     self.door_latch_pat_id = self.cycle_active_pat_id

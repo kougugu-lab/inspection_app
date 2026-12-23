@@ -45,7 +45,14 @@ class SettingsManager:
                 "camera": {"index": 1, "by_path": ""},
                 "capture_res": "1280x720",
                 "roi": [0.15, 0.15, 0.85, 0.85],
-                "read_timeout_sec": 1.0
+                "read_timeout_sec": 1.0,
+                # コミット番号の決め方（QR方式のときだけ有効）。count = トリガーで歩進、ocr = 生産情報の番号を文字認識で読み取り
+                "commit": {
+                    "mode": "count",
+                    "roi": [0.15, 0.70, 0.85, 0.95],
+                    "lang": "eng",
+                    "tessdata_dir": ""
+                }
             },
             "patterns": pats,
             "pattern_order": ["pat_1", "pat_2", "pat_3", "pat_4"],

@@ -33,11 +33,12 @@ from .constants import (
     FONT_FAMILY, FONT_NORMAL, FONT_BOLD, FONT_LARGE,
     FONT_SET_TAB, FONT_SET_LBL, FONT_SET_VAL, FONT_BTN_LARGE,
     RES_OPTIONS, RES_OPTIONS_PREVIEW, RES_OPTIONS_SAVE,
-    VALID_BCM_PINS, INPUT_MODE_QR, INPUT_MODE_SIGNAL
+    VALID_BCM_PINS, INPUT_MODE_QR, INPUT_MODE_SIGNAL, COMMIT_MODE_COUNT, COMMIT_MODE_OCR
 )
 from .hardware import DigitalInputDevice, OutputDevice, resolve_camera_index
 from .qr_dialog import QRCameraDialog
 from .qr_reader import INVALID_FILENAME_CHARS, export_qr_images, validate_pattern_names
+from . import commit_ocr
 from .widgets import create_card, Tooltip, HelpWindow, configure_modal_toplevel, release_modal_toplevel
 
 try:
@@ -625,10 +626,12 @@ class SettingsDialog(tk.Toplevel):
         if self._is_qr_mode():
             self.card_pattern_pins.pack_forget()
             self.card_qr_cam.pack(side=tk.BOTTOM, fill=tk.X, padx=20, pady=(0, 10), before=self.card_cams)
+            self.row_qr_res.pack(fill=tk.X, pady=6, padx=10)
             self.btn_qr_export.pack(fill=tk.X, padx=10, pady=5)
         else:
             self.card_pattern_pins.pack(fill=tk.X, pady=10, before=self.card_reset_pin)
             self.card_qr_cam.pack_forget()
+            self.row_qr_res.pack_forget()
             self.btn_qr_export.pack_forget()
         self.on_pat_sel(None)
 
@@ -664,7 +667,8 @@ class SettingsDialog(tk.Toplevel):
                            "・表示名: メイン画面や履歴で表示されるカメラの名称です。\n"
                            "・カメラ検索: 接続されているカメラを自動で探し、リストへ追加・自動割り当てします。\n"
                            "・テストボタン: 現在のインデックスで正常に映るか、ライブ映像で確認できます。\n"
-                           "・QR読取カメラ: 仕様入力方式が「QRコード」のときだけ表示されます。検査カメラとは別の機器を選び、「範囲設定・読取テスト」で読取範囲を指定します。",
+                           "・QR読取カメラ: 仕様入力方式が「QRコード」のときだけ表示されます。検査カメラとは別の機器を選び、「範囲設定・読取テスト」で読取範囲を指定します。撮影解像度は「画素数」タブで設定します。\n"
+                           "・コミット番号: 「文字認識で読み取り」にすると、QRと同じ生産情報に印字された4桁の番号を文字認識（OCR）で読み取ります。「トリガーで歩進（1サイクルで＋1）」は従来どおりの方式です。「範囲設定・読取テスト」で「コミット番号（青枠）」を選んで番号を囲んでください。Tesseract（OCR）のインストールが必要です。",
             "2. GPIOピン設定": "【概要】Raspberry PiのGPIOピンへの配線設定です。\n"
                             "・トリガー: 検査を起動する入力ピンです。リスト上から順に入力待ちとなり、順番通りに入力された場合のみ有効です。\n"
                             "・パターン判定ピン: どの検査パターンを使うかをピンのON/OFFで決めます（仕様入力方式が「信号入力」のときだけ表示）。\n"
@@ -680,6 +684,7 @@ class SettingsDialog(tk.Toplevel):
                            "  - 対象クラスを空欄にすると全検出物の合計個数で判定します。",
             "4. 保存・画素数設定": "【概要】画像の質や保存先、保存ルールを決めます。\n"
                          "・撮影解像度: カメラから読み出す際の土台のサイズです。大きいほどAIの精度が上がる可能性がありますが、遅くなります。\n"
+                         "・QR読取カメラの撮影解像度: 仕様入力方式が「QRコード」のときだけ表示されます。大きいほど小さなQRやコミット番号を読めますが、読取に時間がかかります。\n"
                          "・各判定画像の保存サイズ: 保存時の大きさを決めます。「保存しない」を選ぶと画像が残りません。\n"
                          "・NG元画像保存: NG判定時に検出枠なしの元画像（NG_RAW）を全バースト分保存するかどうかを設定します（デフォルト: ON）。",
             "5. システム最適化": "【概要】AIの挙動や画面表示、タイマーの微調整です。\n"
@@ -886,17 +891,6 @@ class SettingsDialog(tk.Toplevel):
                     break
         self.v_qr_cam.trace_add("write", _upd_cam)
 
-        _label("解像度:", "QR読取カメラの撮影解像度です。検査カメラの撮影解像度とは別に設定できます。\n"
-                          "大きいほど小さなQRを読めますが、読取に時間がかかります。")
-        v_res = tk.StringVar(value=cfg.get("capture_res", "1280x720"))
-        ttk.Combobox(row, textvariable=v_res, state="readonly", values=RES_OPTIONS,
-                     font=FONT_SET_VAL, width=10).pack(side=tk.LEFT, padx=(0, 15))
-
-        def _upd_res(*a):
-            cfg["capture_res"] = v_res.get()
-            self._mark_changed()
-        v_res.trace_add("write", _upd_res)
-
         _label("制限時間:", "トリガーが入ってからQRを探す最大秒数です。読めた時点で検査に進みます。\n"
                             "QRがない対象では、この時間だけ待ってからSKIPになります。")
         self.v_qr_timeout = tk.StringVar(value=str(cfg.get("read_timeout_sec", 1.0)))
@@ -908,10 +902,59 @@ class SettingsDialog(tk.Toplevel):
         def _on_roi(roi):
             cfg["roi"] = roi
             self._mark_changed()
+
+        def _on_commit_roi(roi):
+            cfg["commit"]["roi"] = roi
+            self._mark_changed()
         btn = tk.Button(row, text="範囲設定・読取テスト", font=FONT_BTN_LARGE, bg=COLOR_ACCENT,
-                        fg="black", relief="flat", command=lambda: self._open_qr_dialog(on_roi=_on_roi))
+                        fg="black", relief="flat",
+                        command=lambda: self._open_qr_dialog(on_roi=_on_roi, on_commit_roi=_on_commit_roi))
         btn.pack(side=tk.LEFT)
-        Tooltip(btn, "カメラ映像を見ながら、QRを読み取る範囲の指定と読取テストを行います。")
+        Tooltip(btn, "カメラ映像を見ながら、QRを読み取る範囲の指定と読取テストを行います。\n"
+                     "コミット番号を「文字認識で読み取り」にしているときは、番号の範囲も指定できます。")
+
+        # --- コミット番号の決め方 ---
+        c_cfg = cfg.setdefault("commit", {})
+        for k, v in (("mode", COMMIT_MODE_COUNT), ("roi", list(commit_ocr.DEFAULT_COMMIT_ROI)),
+                     ("lang", commit_ocr.DEFAULT_LANG), ("tessdata_dir", "")):
+            c_cfg.setdefault(k, v)
+        row2 = tk.Frame(inner, bg=COLOR_BG_PANEL)
+        row2.pack(fill=tk.X, pady=(8, 0))
+
+        def _label2(text, tip):
+            lbl = tk.Label(row2, text=text, font=FONT_SET_VAL, bg=COLOR_BG_PANEL, fg=COLOR_TEXT_MAIN)
+            lbl.pack(side=tk.LEFT, padx=(0, 5))
+            Tooltip(lbl, tip)
+
+        mode_labels = {COMMIT_MODE_COUNT: "トリガーで歩進（1サイクルで＋1）", COMMIT_MODE_OCR: "文字認識で読み取り"}
+        _label2("コミット番号:", "トリガーで歩進: 従来どおり、起動時に入力した番号から、1サイクル（全トリガー完了）ごとに+1します。\n"
+                                 "文字認識で読み取り: QRと同じ生産情報に印字された4桁の番号を、QR読取カメラの画像から文字認識（OCR）で読み取ります。\n"
+                                 "読めなかったときは前の番号+1で続け、番号が飛んだときは画面とログで知らせます。\n"
+                                 "起動時の番号入力は不要です（ドアラインのときだけ、最初のワークの Fr / Rr を選びます）。")
+        self.v_commit_mode = tk.StringVar(value=mode_labels.get(c_cfg["mode"], mode_labels[COMMIT_MODE_COUNT]))
+        ttk.Combobox(row2, textvariable=self.v_commit_mode, state="readonly", values=list(mode_labels.values()),
+                     font=FONT_SET_VAL, width=30).pack(side=tk.LEFT, padx=(0, 15))
+
+        def _upd_commit_mode(*a):
+            c_cfg["mode"] = next(k for k, v in mode_labels.items() if v == self.v_commit_mode.get())
+            self._mark_changed()
+        self.v_commit_mode.trace_add("write", _upd_commit_mode)
+
+        _label2("言語データ:", "OCRの言語データの名前です（通常は eng）。06P_label と同じ eng_best なども使えます。")
+        self.v_commit_lang = tk.StringVar(value=c_cfg.get("lang", commit_ocr.DEFAULT_LANG))
+        tk.Entry(row2, textvariable=self.v_commit_lang, font=FONT_SET_VAL, width=10, bg=COLOR_BG_INPUT,
+                 fg="white", insertbackground="white", relief="solid", bd=1).pack(side=tk.LEFT, padx=(0, 15))
+        _label2("フォルダ:", "言語データ（.traineddata）のあるフォルダです。空欄なら Tesseract 標準のフォルダを使います。")
+        self.v_commit_tessdata = tk.StringVar(value=c_cfg.get("tessdata_dir", ""))
+        tk.Entry(row2, textvariable=self.v_commit_tessdata, font=FONT_SET_VAL, width=28, bg=COLOR_BG_INPUT,
+                 fg="white", insertbackground="white", relief="solid", bd=1).pack(side=tk.LEFT)
+
+        def _upd_commit_text(*a):
+            c_cfg["lang"] = self.v_commit_lang.get().strip() or commit_ocr.DEFAULT_LANG
+            c_cfg["tessdata_dir"] = self.v_commit_tessdata.get().strip()
+            self._mark_changed()
+        self.v_commit_lang.trace_add("write", _upd_commit_text)
+        self.v_commit_tessdata.trace_add("write", _upd_commit_text)
 
     def _qr_camera_conflict(self):
         """QR読取カメラが検査カメラと同じ機器なら、その検査カメラ名を返す"""
@@ -921,7 +964,7 @@ class SettingsDialog(tk.Toplevel):
                 return c.get("name", "") or c["id"]
         return None
 
-    def _open_qr_dialog(self, on_roi=None, on_text=None):
+    def _open_qr_dialog(self, on_roi=None, on_text=None, on_commit_roi=None):
         conflict = self._qr_camera_conflict()
         if conflict:
             messagebox.showerror(
@@ -934,8 +977,10 @@ class SettingsDialog(tk.Toplevel):
         if app is not None:
             app._close_qr_camera()
         cfg = self.temp_data["pattern_input"]
+        c_cfg = cfg.get("commit", {})
+        commit_cfg = c_cfg if (on_roi and c_cfg.get("mode") == COMMIT_MODE_OCR) else None
         QRCameraDialog(self, cfg["camera"], cfg["capture_res"], cfg.get("roi"),
-                       on_roi=on_roi, on_text=on_text)
+                       on_roi=on_roi, on_text=on_text, commit_cfg=commit_cfg, on_commit_roi=on_commit_roi)
 
     def refresh_cam(self):
         for w in self.cam_body.winfo_children():
@@ -2070,6 +2115,25 @@ class SettingsDialog(tk.Toplevel):
         inner_a = _make_group("基本撮影設定")
         cb_cap, v_cap, opt_cap = _row(inner_a, "撮影解像度", "capture_res", RES_OPTIONS, "カメラから取得する画像の元サイズです。")
 
+        # QR読取カメラの撮影解像度（QR方式のときだけ表示する）
+        qr_cfg = self.temp_data["pattern_input"]
+        self.row_qr_res = tk.Frame(inner_a, bg=COLOR_BG_PANEL)
+        lbl_qr = tk.Label(self.row_qr_res, text="QR読取カメラの撮影解像度", font=FONT_SET_VAL,
+                          bg=COLOR_BG_PANEL, fg=COLOR_TEXT_MAIN, anchor="w", width=30)
+        lbl_qr.pack(side=tk.LEFT)
+        Tooltip(lbl_qr, "QR読取カメラの撮影解像度です。検査カメラの撮影解像度とは別に設定できます。\n"
+                        "大きいほど小さなQRやコミット番号を読めますが、読取に時間がかかります。\n"
+                        "仕様入力方式が「QRコード」のときだけ表示されます。")
+        v_qr_res = tk.StringVar(value=_to_friendly(qr_cfg.get("capture_res", "1280x720")))
+        ttk.Combobox(self.row_qr_res, textvariable=v_qr_res, state="readonly",
+                     values=[_to_friendly(o) for o in RES_OPTIONS],
+                     font=FONT_SET_VAL, width=25).pack(side=tk.RIGHT, padx=5)
+
+        def _upd_qr_res(*a):
+            qr_cfg["capture_res"] = _to_raw(v_qr_res.get())
+            self._mark_changed()
+        v_qr_res.trace_add("write", _upd_qr_res)
+
         # グループB: 表示設定
         inner_b = _make_group("表示設定")
         _row(inner_b, "プレビュー解像度", "preview_res", RES_OPTIONS_PREVIEW, "メイン画面のモニタ用サイズ。")
@@ -3088,6 +3152,14 @@ ctl.!default {{
             timeout = 0.0
         if not error and not (0.0 < timeout <= 30.0):
             error = "QR読取の制限時間には、0より大きく30以下の数値を入力してください。"
+        c_cfg = self.temp_data["pattern_input"].get("commit", {})
+        if not error and c_cfg.get("mode") == COMMIT_MODE_OCR:
+            commit_ocr.clear_availability_cache()
+            ok, reason = commit_ocr.check_available(c_cfg.get("lang", commit_ocr.DEFAULT_LANG),
+                                                    c_cfg.get("tessdata_dir", ""))
+            if not ok:
+                error = ("コミット番号を「文字認識で読み取り」にしていますが、文字認識（OCR）を使えません。\n"
+                         f"{reason}\n\n{commit_ocr.INSTALL_HINT}")
         if error:
             messagebox.showerror("バリデーションエラー", error, parent=self)
             return False

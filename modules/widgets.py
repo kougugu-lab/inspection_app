@@ -255,6 +255,39 @@ class HelpWindow(tk.Toplevel):
                   command=self.destroy).pack(fill=tk.X)
 
 
+class DoorStartDialog(tk.Toplevel):
+    """ドアラインでコミット番号を自動読取するとき、起動時に最初のワークが Fr か Rr かを選ぶ"""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("最初のワーク")
+        self.result = "Fr"
+        self.geometry("460x300")
+        self.configure(bg=COLOR_BG_MAIN)
+        configure_modal_toplevel(self, parent)
+        tk.Label(self, text="最初に来るワークを選んでください", font=FONT_BOLD,
+                 bg=COLOR_BG_MAIN, fg=COLOR_TEXT_MAIN).pack(pady=(25, 5))
+        tk.Label(self, text="コミット番号は生産情報から文字認識で読み取ります。\n以後は Fr → Rr の順に進みます。",
+                 font=FONT_NORMAL, bg=COLOR_BG_MAIN, fg=COLOR_TEXT_SUB, justify=tk.CENTER).pack(pady=(0, 15))
+        row = tk.Frame(self, bg=COLOR_BG_MAIN)
+        row.pack(fill=tk.BOTH, expand=True, padx=20, pady=(0, 25))
+        for side in ("Fr", "Rr"):
+            tk.Button(row, text=side, font=FONT_LARGE, bg=COLOR_ACCENT, fg="#000000", relief="flat",
+                      command=lambda s=side: self._choose(s)).pack(side=tk.LEFT, expand=True, fill=tk.BOTH, padx=8)
+        self.protocol("WM_DELETE_WINDOW", lambda: self._choose("Fr"))
+        self.wait_window(self)
+
+    def _choose(self, side):
+        self.result = side
+        release_modal_toplevel(self)
+        self.destroy()
+
+
+def ask_door_start_side(parent):
+    """最初のワークの Fr / Rr を選ぶ。閉じた場合は Fr"""
+    return DoorStartDialog(parent).result
+
+
 class TenKeyDialog(tk.Toplevel):
     def __init__(self, parent, title, initial_value="", is_half_step=False):
         super().__init__(parent)

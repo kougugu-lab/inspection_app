@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 
 # --- バージョン ---
-VERSION = "v3.8.0"
+VERSION = "v3.9.0"
 
 # 仕様情報遅延キュー中のサイクル（検査SKIP）を表す内部パターンID
 # None と区別し、2つ目以降のトリガーでパターン再決定されないようにする
@@ -17,6 +17,9 @@ DELAYED_SKIP_PATTERN_ID = "__DELAYED_SKIP__"
 # --- 仕様（パターン）の入力方式 ---
 INPUT_MODE_SIGNAL = "signal"  # GPIOピンのON/OFFの組み合わせ（デフォルト）
 INPUT_MODE_QR = "qr"          # QRコード（内容 = パターン名称）
+# コミット番号の決め方（QR方式のときだけ選べる）
+COMMIT_MODE_COUNT = "count"   # トリガーで歩進（1サイクルで＋1、従来どおり）
+COMMIT_MODE_OCR = "ocr"       # 文字認識で読み取り（QRと同じ生産情報の番号をOCRで読む）
 
 # QR未登録・QRカメラ異常のサイクルを表す内部パターンIDの接頭辞（後ろに連番が付く）
 QR_ERROR_PATTERN_PREFIX = "__QR_ERROR__"
